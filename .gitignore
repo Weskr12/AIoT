@@ -9,3 +9,4 @@ board/mediamtx
 __pycache__/
 node_modules/
 snapshots/
+*.eim

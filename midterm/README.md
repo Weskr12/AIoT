@@ -34,7 +34,10 @@ board/start.sh            啟動伺服器並印出推流 / 觀看網址
 board/stop.sh             停止伺服器
 pc/rtsp_viewer.py         電腦端 OpenCV 觀看器（顯示解析度與 FPS，可截圖）
 tests/e2e_fake_camera.mjs 端對端自動測試：假相機推流 → UNO Q → 觀看端
+yolo/                     在 UNO Q 上即時辨識（人臉、YOLOX），換 .eim 權重就能辨識不同東西
 ```
+
+板上辨識的用法和換權重的方法見 [yolo/README.md](yolo/README.md)。
 
 ## 安裝步驟
 
