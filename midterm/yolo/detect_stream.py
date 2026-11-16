@@ -43,7 +43,8 @@ class LatestFrame:
         while True:
             cap = cv2.VideoCapture(int(self.source) if self.source.isdigit() else self.source)
             if not cap.isOpened():
-                print(f"等待串流 {self.source} ...", flush=True)
+                print(f"等待串流 {self.source} ...（如果手機已在推流卻連不上，"
+                      "請確認推流頁的 video codec 選的是 H264，這裡解不開 AV1）", flush=True)
                 time.sleep(2)
                 continue
             print(f"已連上 {self.source}", flush=True)

@@ -20,6 +20,8 @@ sh run.sh yolo-x-nano        # 換成 YOLOX-Nano，可辨識 80 種物件
 sh run.sh stop               # 停止
 ```
 
+**手機推流時 video codec 一定要選 H264。** 推流頁預設是 AV1，瀏覽器看得到，但板子上的 OpenCV 沒有 AV1 解碼器，辨識程式會一直停在「等待串流」。
+
 電腦瀏覽器開 `http://<板子IP>:8090/` 就能看到標註畫面，下方會顯示推論時間、FPS 和偵測到的東西。
 `http://<板子IP>:8090/detections` 會回傳最新一張的偵測結果（JSON），方便其他程式使用。
 
