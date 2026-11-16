@@ -1,0 +1,11 @@
+# 憑證與私鑰不進版控（由 setup.sh 在板子上產生）
+*.key
+*.crt
+*.pem
+# MediaMTX 執行檔與下載檔
+board/mediamtx
+*.tar.gz
+*.log
+__pycache__/
+node_modules/
+snapshots/
