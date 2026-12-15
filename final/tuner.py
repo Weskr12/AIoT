@@ -28,11 +28,15 @@ STRINGS = {  # 低音弦 → 高音弦
 SR = 44100          # 取樣率
 FRAME = 4096        # 每次分析的樣本數（約 93 ms，低音 E 也有 7 個週期以上）
 HOP = 2048          # 每次前進的樣本數（約每秒更新 21 次）
-FMIN, FMAX = 70.0, 400.0   # 只在吉他空弦附近找，降低八度錯誤
+FMIN, FMAX = 70.0, 1400.0  # 吉他全音域：E2（82 Hz）到 24 格 E6（1319 Hz）
+FMAX_STRING = 400.0        # 調弦模式只需要空弦範圍，範圍小比較不會抓錯八度
+MODE = "note"              # "note"＝顯示任何音；"string"＝標準調弦
 YIN_THRESHOLD = 0.25   # YIN 門檻（越大越寬鬆，原本 0.15）
 UNVOICED_MAX = 0.5     # 谷底高於這個值就當作不是音高（原本 0.35）
 RMS_GATE = 0.001       # 音量門檻（原本 0.01；筆電麥克風收音小，要放寬）
 HOLD_SEC = 2.0         # 偵測不到之後，畫面保留上一個結果的秒數
+OCTAVE_RATIO = 0.5     # 兩倍週期的谷底深度 < 這個比例 × 目前谷底 → 改判低八度
+OCTAVE_MIN_AP = 0.02   # 目前谷底已經很深（很乾淨）就不檢查，避免把真的高音改低
 QUIET_RMS = 0.01       # 音量小於這個值時算「小聲」…
 QUIET_AP = 0.03        # …小聲時只接受非週期性很低（很乾淨）的結果，避免尾音被雜訊拉歪
 
@@ -73,10 +77,31 @@ def yin_pitch(frame: np.ndarray, sr: int = SR):
                 t += 1
             tau = t
             break
-    if tau is None:                      # 沒有低於門檻 → 取全域最小但標記為不可靠
-        tau = tau_min + int(np.argmin(dprime[tau_min:tau_max]))
+    if tau is None:                      # 沒有低於門檻（雜訊大）→ 退而求其次
+        seg = dprime[tau_min:tau_max]
+        gmin = float(seg.min())
+        # 不直接取全域最低點（常常落在 2 倍、3 倍週期），而是取「第一個夠接近最低點的谷」
+        tau = tau_min + int(np.argmin(seg))
+        for t in range(tau_min + 1, tau_max - 1):
+            if (dprime[t] <= dprime[t - 1] and dprime[t] <= dprime[t + 1]
+                    and dprime[t] <= gmin * 1.15 + 0.02):
+                tau = t
+                break
         if dprime[tau] > UNVOICED_MAX:
             return None, float(dprime[tau])
+
+    # 3.5 八度修正：如果「兩倍週期」那裡的谷底明顯更深，代表剛才抓到的是 2 倍頻
+    #     （筆電麥克風低頻收不好，低音弦的基頻常常很弱）
+    for _ in range(2):                   # 最多往下修兩個八度
+        t2 = 2 * tau
+        if t2 + 3 >= tau_max or dprime[tau] < OCTAVE_MIN_AP:
+            break
+        lo, hi = t2 - 3, t2 + 4
+        t2 = lo + int(np.argmin(dprime[lo:hi]))
+        if dprime[t2] < OCTAVE_RATIO * dprime[tau]:
+            tau = t2
+        else:
+            break
 
     # 4. 拋物線插值，取得小於一個樣本的精度
     if 1 <= tau < tau_max:
@@ -100,21 +125,44 @@ def nearest_string(f: float, locked: str | None = None):
     return name, STRINGS[name]
 
 
-def render(f: float, locked: str | None) -> str:
-    name, ref = nearest_string(f, locked)
-    c = cents(f, ref)
+NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+SOLFEGE = ["Do", "Do#", "Re", "Re#", "Mi", "Fa", "Fa#", "Sol", "Sol#", "La", "La#", "Si"]
+
+
+def note_of(f: float):
+    """頻率 → (音名含八度, 唱名, 該音的標準頻率, 偏差 cents)"""
+    midi = 69 + 12 * np.log2(f / 440.0)
+    n = int(round(midi))
+    ref = 440.0 * 2 ** ((n - 69) / 12)
+    return f"{NOTE_NAMES[n % 12]}{n // 12 - 1}", SOLFEGE[n % 12], ref, (midi - n) * 100
+
+
+def meter(c: float) -> str:
     width = 21                          # 指針區寬度，每格 5 cents，範圍 ±50
     pos = int(round(np.clip(c, -50, 50) / 5)) + width // 2
     bar = ["-"] * width
     bar[width // 2] = "|"
     bar[pos] = "●"
+    return "[" + "".join(bar) + "]"
+
+
+def render_note(f: float) -> str:
+    name, sol, ref, c = note_of(f)
+    return f"{name:>4} {sol:<4}  {f:7.2f} Hz  {meter(c)}  {c:+6.1f} cents"
+
+
+def render(f: float, locked: str | None) -> str:
+    if MODE == "note" and not locked:
+        return render_note(f)
+    name, ref = nearest_string(f, locked)
+    c = cents(f, ref)
     if abs(c) <= 3:
         status = "✓ 準"
     elif c < 0:
         status = "↑ 太低，轉緊"
     else:
         status = "↓ 太高，轉鬆"
-    return f"{name:>3}  {f:7.2f} Hz  [{''.join(bar)}]  {c:+6.1f} cents  {status}"
+    return f"{name:>3}  {f:7.2f} Hz  {meter(c)}  {c:+6.1f} cents  {status}"
 
 
 class Tuner:
@@ -225,29 +273,56 @@ def pluck(freq, dur=1.5, sr=SR, seed=0):
     return (out / np.max(np.abs(out)) * 0.5).astype(np.float32)
 
 
+def _measure(sig):
+    """跳過起音，回傳最後一個即時結果"""
+    tuner = Tuner()
+    est = None
+    for i in range(int(0.1 * SR), int(0.7 * SR), HOP):
+        r, state = tuner.process(sig[i:i + FRAME])
+        est = r if state == "live" else est
+    return est
+
+
 def selftest():
-    print("用合成撥弦音測試（實際頻率 → 偵測結果）\n")
+    global MODE, FMAX
+    full_fmax = FMAX
+
+    print("【1】調弦模式：六條空弦，各測準音、偏低 20、偏高 15 cents\n")
+    MODE, FMAX = "string", FMAX_STRING
     worst = 0.0
     for name, ref in STRINGS.items():
         for detune in (-20, 0, +15):
             true_f = ref * 2 ** (detune / 1200)
-            sig = pluck(true_f, seed=hash(name) % 1000)
-            tuner = Tuner()
-            est = None
-            for i in range(int(0.1 * SR), int(0.8 * SR), HOP):   # 跳過起音
-                r, state = tuner.process(sig[i:i + FRAME])
-                est = r if state == "live" else est
+            est = _measure(pluck(true_f, dur=1.0, seed=hash(name) % 1000))
             err = cents(est, true_f) if est else float("nan")
             worst = max(worst, abs(err))
-            print(f"{name} {detune:+3d}c  真實 {true_f:7.2f} Hz → "
-                  f"{render(est, None)}   (誤差 {err:+.1f} c)")
-    print(f"\n最大誤差：{worst:.1f} cents")
+            print(f"{name} {detune:+3d}c → {render(est, None)}   (誤差 {err:+.1f} c)")
+    print(f"\n調弦模式最大誤差：{worst:.1f} cents\n")
+
+    print("【2】任意音模式：E2 ~ E6 共 49 個半音（含 2 倍頻比基頻強的情況）")
+    MODE, FMAX = "note", full_fmax
+    wrong, worst = [], 0.0
+    for midi in range(40, 89):
+        true_f = 440.0 * 2 ** ((midi - 69) / 12)
+        est = _measure(pluck(true_f, dur=1.0, seed=midi))
+        want = note_of(true_f)[0]
+        got = note_of(est)[0] if est else "—"
+        if got != want:
+            wrong.append(f"{want}→{got}")
+        else:
+            worst = max(worst, abs(cents(est, true_f)))
+    print(f"音名錯誤 {len(wrong)} 個{('：' + ', '.join(wrong)) if wrong else ''}；"
+          f"音高最大誤差 {worst:.1f} cents")
+    for f in (82.41, 196.0, 261.63, 440.0, 1318.51):
+        print("  範例 " + render_note(f))
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="最簡化吉他調音器")
     ap.add_argument("--device", type=int, default=None, help="音訊輸入裝置編號")
-    ap.add_argument("--string", choices=list(STRINGS), help="鎖定某一條弦")
+    ap.add_argument("--mode", choices=["note", "string"], default="note",
+                    help="note＝顯示彈出的任何音（預設）；string＝標準調弦")
+    ap.add_argument("--string", choices=list(STRINGS), help="鎖定某一條弦（自動切到調弦模式）")
     ap.add_argument("--wav", help="用 WAV 檔測試")
     ap.add_argument("--list-devices", action="store_true")
     ap.add_argument("--selftest", action="store_true")
@@ -259,6 +334,9 @@ if __name__ == "__main__":
                     help=f"聲音消失後保留顯示的秒數（預設 {HOLD_SEC}）")
     a = ap.parse_args()
     RMS_GATE, YIN_THRESHOLD, HOLD_SEC = a.gate, a.yin, a.hold
+    MODE = "string" if a.string else a.mode
+    if MODE == "string":
+        FMAX = FMAX_STRING
 
     if a.list_devices:
         import sounddevice as sd
