@@ -145,7 +145,8 @@ def _feed(blocks):
         abc = qz.abc(qz.slot(now) if (open_note and qz.running) else None)
         offs = [abs(x.offset_ms) for x in qz.notes[-8:]]
         return {"running": qz.running, "abc": abc, "bpm": qz.bpm, "sub": qz.sub, "beats": qz.beats,
-                "n": len(qz.notes), "off": round(sum(offs) / len(offs)) if offs else None}
+                "n": len(qz.notes), "off": round(sum(offs) / len(offs)) if offs else None,
+                "play": qz.play}
 
     def handle_metro(cmd):
         """節拍器指令：開始（網頁送來的時間換算成音訊時間）、停止、校正、清除譜"""
@@ -437,6 +438,10 @@ svg{width:100%;height:auto;display:block}
 #mstat{color:var(--mute);font-size:13px}
 .scorecard{margin-top:18px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px 16px}
 #score{color:var(--ink);min-height:60px}
+#score .playing,#score .playing path{fill:var(--hit)!important;stroke:var(--hit)}
+.playbar{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:4px 0 6px;font-size:14px;color:var(--mute)}
+.playbar label{display:flex;align-items:center;gap:6px}
+.playbar select{font:inherit;padding:2px 6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
 #score svg{max-width:100%}
 .tabcard{margin-top:18px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px 10px}
 .tabtitle{font-size:14px;color:var(--mute);margin:0 0 4px 10px}
@@ -477,7 +482,12 @@ svg{width:100%;height:auto;display:block}
 <span><button id="unlock" style="display:none">解除鎖定</button> <span id="toast"></span></span></div></section>
 <section class="scorecard"><div class="tabtitle" style="display:flex;justify-content:space-between;align-items:center">
 <span>樂譜（跟著節拍器寫，吉他記譜：比實際音高高八度）<span id="scoreinfo"></span></span>
-<button id="clearScore" class="btn">清除譜</button></div><div id="score"></div></section>
+<button id="clearScore" class="btn">清除譜</button></div>
+<div class="playbar"><button id="pgo" class="go" disabled>▶ 回放</button>
+  <label>速度 <select id="pspeed"><option value="0.5">0.5 倍</option><option value="0.75">0.75 倍</option><option value="1" selected>原速</option></select></label>
+  <label><input id="pclick" type="checkbox" checked> 加節拍器聲</label>
+  <span id="pstat">譜出現後就可以回放，聽聽看讀出來的音和節奏對不對</span></div>
+<div id="score"></div></section>
 <section class="tabcard"><div class="tabtitle" style="display:flex;justify-content:space-between;align-items:center">
 <span>最近彈的音（TAB 譜，最多 48 個）<span id="tabcount"></span>：後面的音出現後，前面的位置可能被修正</span>
 <button id="clearTab" class="btn">清除紀錄</button></div>
@@ -639,16 +649,94 @@ $("mcal").addEventListener("click",()=>post({metro:"calibrate"}));
 $("clearScore").addEventListener("click",()=>post({metro:"clear"}));
 buildDots(4);
 
+// ---- 回放：把譜上的音符依記下來的節奏合成出來（Web Audio，不需要網路）----
+let lastScore=null, playing=null;
+function pluckWave(ctx){            // 撥弦的音色：基頻＋遞減的泛音
+  const n=16, re=new Float32Array(n), im=new Float32Array(n);
+  for(let k=1;k<n;k++)im[k]=Math.pow(k,-1.3)*(k===2?1.2:1);
+  return ctx.createPeriodicWave(re,im);
+}
+function playNote(ctx,dest,t,midi,dur){
+  const f=440*Math.pow(2,(midi-69)/12);
+  const o=ctx.createOscillator();o.setPeriodicWave(ctx._pw||(ctx._pw=pluckWave(ctx)));o.frequency.value=f;
+  const lp=ctx.createBiquadFilter();lp.type="lowpass";lp.frequency.setValueAtTime(Math.min(8000,f*12),t);
+  lp.frequency.exponentialRampToValueAtTime(Math.min(4000,f*4),t+Math.max(0.05,dur));
+  const g=ctx.createGain();g.gain.setValueAtTime(0.0001,t);g.gain.exponentialRampToValueAtTime(0.35,t+0.004);
+  g.gain.exponentialRampToValueAtTime(0.08,t+Math.max(0.01,dur));             // 撥弦後慢慢衰減
+  g.gain.exponentialRampToValueAtTime(0.0001,t+dur+0.06);                     // 下一個音／放開時止音
+  o.connect(lp).connect(g).connect(dest);o.start(t);o.stop(t+dur+0.08);
+  return o;
+}
+function schedulePlayback(ctx,sc,t0,speed,withClick){
+  // 回傳每個記號的開始時間（秒），讓畫面跟著標顏色
+  const step=60/sc.bpm*4/sc.sub/speed, play=sc.play, times=[], nodes=[];
+  for(let i=0;i<play.length;i++){
+    const [st,du,midi,cont]=play[i];times.push(t0+st*step);
+    if(midi<0||cont)continue;
+    let total=du;for(let j=i+1;j<play.length&&play[j][3]===1;j++)total+=play[j][1];   // 連結線：合成一個長音
+    nodes.push(playNote(ctx,ctx.destination,t0+st*step,midi,total*step));
+  }
+  if(withClick){
+    const last=play.length?play[play.length-1][0]+play[play.length-1][1]:0, perBeat=sc.sub/4;
+    for(let q=0;q<last;q+=perBeat){
+      const src=ctx.createBufferSource();src.buffer=nb;const bp=ctx.createBiquadFilter();bp.type="bandpass";
+      bp.frequency.value=(q/perBeat)%sc.beats===0?3800:2600;const g=ctx.createGain();g.gain.value=0.5;
+      src.connect(bp).connect(g).connect(ctx.destination);src.start(t0+q*step);nodes.push(src);
+    }
+  }
+  return {times,nodes,end:t0+(play.length?(play[play.length-1][0]+play[play.length-1][1])*step:0)+0.3};
+}
+function marks(){return [...document.querySelectorAll("#score .abcjs-note, #score .abcjs-rest")]}
+async function startPlay(){
+  if(!lastScore||!lastScore.play||!lastScore.play.length)return;
+  ac=ac||new (window.AudioContext||window.webkitAudioContext)();await ac.resume();nb=nb||noiseBuf();
+  const sc=lastScore, speed=+$("pspeed").value, t0=ac.currentTime+0.15;
+  const {times,nodes,end}=schedulePlayback(ac,sc,t0,speed,$("pclick").checked);
+  playing={sc,times,nodes,end,idx:-1,els:marks()};
+  $("pgo").textContent="■ 停止";$("pgo").classList.add("on");
+  requestAnimationFrame(playLoop);
+}
+function stopPlay(manual){
+  if(!playing)return;
+  if(manual)playing.nodes.forEach(n=>{try{n.stop()}catch(e){}});      // 手動停止：只停掉回放排好的聲音
+  playing.els.forEach(e=>e.classList.remove("playing"));playing=null;
+  $("pgo").textContent="▶ 回放";$("pgo").classList.remove("on");$("pstat").textContent=manual?"已停止":"回放結束";
+}
+function playLoop(){
+  if(!playing||!ac)return;
+  const now=ac.currentTime;
+  if(now>playing.end){stopPlay();return}
+  let i=playing.idx;while(i+1<playing.times.length&&playing.times[i+1]<=now)i++;
+  if(i!==playing.idx){
+    playing.els.forEach(e=>e.classList.remove("playing"));
+    if(playing.els[i])playing.els[i].classList.add("playing");
+    playing.idx=i;
+    const [st,du,midi,cont,s,f]=playing.sc.play[i], perBar=playing.sc.sub*playing.sc.beats/4;
+    $("pstat").textContent=`第 ${Math.floor(st/perBar)+1} 小節第 ${st%perBar+1} 格`;
+    if(midi>=0){                       // 在上方和指板上顯示正在播的音
+      const NN=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"],SO=["Do","Do#","Re","Re#","Mi","Fa","Fa#","Sol","Sol#","La","La#","Si"];
+      $("note").textContent=NN[midi%12]+(Math.floor(midi/12)-1);$("sol").textContent=SO[midi%12];
+      const cands=[];OPEN.forEach((o,k)=>{const fr=midi-o;if(fr>=0&&fr<=FRETS)cands.push([k+1,fr])});
+      const pos=(s&&f!=null)?[s,f]:cands[0];
+      drawDots(cands,pos,false);handG.innerHTML="";
+      $("pos").textContent="回放中："+label(pos);$("alt").textContent="";$("app").className="";
+    }
+  }
+  requestAnimationFrame(playLoop);
+}
+$("pgo").addEventListener("click",()=>playing?stopPlay(true):startPlay());
+
 // ---- 樂譜：abcjs 把 ABC 記譜畫成五線譜（只在內容變了才重畫）----
 let lastAbc=null;
 function drawScore(sc){
-  if(!sc)return;
+  if(!sc||playing)return;              // 回放時譜先固定不動
+  lastScore=sc;$("pgo").disabled=!(sc.play&&sc.play.length);
   const info=sc.n?`（${sc.n} 個音，${sc.bpm} BPM，最小 ${sc.sub} 分音符${sc.off!=null?`，和拍子平均差 ${sc.off} ms`:""}）`:"";
   $("scoreinfo").textContent=info;
   const abc=sc.abc||"";
   if(abc===lastAbc)return;lastAbc=abc;
   if(!abc){$("score").innerHTML='<span style="color:var(--mute);font-size:14px">按「開始節拍器」後跟著拍子彈，譜會出現在這裡</span>';return}
-  if(window.ABCJS)ABCJS.renderAbc("score",abc,{responsive:"resize",staffwidth:1100,paddingtop:0,paddingbottom:0,
+  if(window.ABCJS)ABCJS.renderAbc("score",abc,{responsive:"resize",staffwidth:1100,paddingtop:0,paddingbottom:0,add_classes:true,
     foregroundColor:getComputedStyle(document.body).color});
   else $("score").textContent=abc;
 }
@@ -657,6 +745,7 @@ drawScore({abc:""});
 let ignCount=0, knkCount=0;
 function update(d){
   const app=$("app");
+  if(playing)return;                   // 回放中：畫面交給回放
   drawScore(d.score);
   if(d.score&&d.score.running&&!mOn&&!ac){$("mstat").textContent=`節拍器（示範）：${d.score.bpm} BPM、最小 ${d.score.sub} 分音符`}
   $("unlock").style.display=d.anchor?"inline-block":"none";

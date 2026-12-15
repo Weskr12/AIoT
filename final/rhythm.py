@@ -102,10 +102,14 @@ class Quantizer:
     # ---------- 時值 ----------
     def events(self, now_q: int | None = None):
         """整理成 (開始格, 格數, midi 或 None＝休止) 的序列"""
+        return [(a, b, c) for a, b, c, _ in self._events_ix(now_q)]
+
+    def _events_ix(self, now_q: int | None = None):
+        """同 events()，另外附上音符在 self.notes 裡的編號（休止符是 None）"""
         out, cursor = [], 0
         for i, n in enumerate(self.notes):
             if n.q > cursor:
-                out.append((cursor, n.q - cursor, None))
+                out.append((cursor, n.q - cursor, None, None))
             nxt = self.notes[i + 1].q if i + 1 < len(self.notes) else None
             if n.end_q is not None:
                 end = n.end_q if nxt is None else min(n.end_q, nxt)
@@ -114,9 +118,9 @@ class Quantizer:
             else:
                 end = max(now_q if now_q is not None else n.q + 1, n.q + 1)   # 還在響
             end = max(end, n.q + 1)
-            out.append((n.q, end - n.q, n.midi))
+            out.append((n.q, end - n.q, n.midi, i))
             if nxt is not None and end < nxt:
-                out.append((end, nxt - end, None))
+                out.append((end, nxt - end, None, None))
                 end = nxt
             cursor = end
         return out
@@ -159,16 +163,25 @@ class Quantizer:
         return prefix + s
 
     def abc(self, now_q: int | None = None, title: str = "") -> str:
-        evs = self.events(now_q)
+        """ABC 記譜。同時在 self.play 留下回放用的清單：譜上每一個音符／休止符記號依序一筆
+        [開始格, 格數, midi（休止符 -1）, 是否是連結線後半（1＝接續前一個記號，不重新撥弦）, 弦, 格]"""
+        evs = self._events_ix(now_q)
         per_bar = self.per_bar
         tokens, pos, bar_acc = [], 0, {}
-        for start, dur, midi in evs:
+        self.play = []
+        for start, dur, midi, ix in evs:
             remaining = dur
+            first = True
+            n = self.notes[ix] if ix is not None else None
             while remaining > 0:
                 room = per_bar - pos % per_bar
                 d = min(remaining, room)
                 parts = self._split(d)
                 for j, c in enumerate(parts):
+                    self.play.append([pos + sum(parts[:j]), c, -1 if midi is None else midi,
+                                      0 if (first or midi is None) else 1,
+                                      n.string if n else None, n.fret if n else None])
+                    first = False
                     if midi is None:
                         tok = "z" + (str(c) if c != 1 else "")
                     else:
@@ -280,6 +293,19 @@ def selftest():
     # 4) 跨小節的長音（連結線）
     tie = [(60, 6), (62, 4), (64, 6), (65, 8), (67, 8)]
     check("跨小節的長音", tie, 120, 8, 30, seed=3)
+
+    # 回放清單要和譜上的記號一一對應（網頁靠順序把正在播的記號標顏色）
+    import re
+    q2 = Quantizer()
+    q2.start(0, 120, 8)
+    for t, m in [(0.0, 60), (0.75, 62), (1.0, 64), (2.5, 65), (4.5, 67)]:    # 含附點、休止、跨小節
+        q2.on_note(t + 0.001, m)
+    q2.on_release(5.0)
+    body = q2.abc().split("\n", 6)[6]
+    marks = re.findall(r"[=^]*[A-Ga-gz][,']*\d*", body)
+    ok = len(marks) == len(q2.play) and all((m.startswith("z")) == (p[2] == -1) for m, p in zip(marks, q2.play))
+    ok_all &= ok
+    print(f"{'✓' if ok else '✗'} 回放清單和譜上的記號一一對應（{len(q2.play)} 個記號）：{body.replace(chr(10), ' ')}")
 
     print("\n小星星的 ABC 記譜：")
     print(qz.abc())
