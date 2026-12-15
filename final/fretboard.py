@@ -486,6 +486,7 @@ svg{width:100%;height:auto;display:block}
 <div class="playbar"><button id="pgo" class="go" disabled>▶ 回放</button>
   <label>速度 <select id="pspeed"><option value="0.5">0.5 倍</option><option value="0.75">0.75 倍</option><option value="1" selected>原速</option></select></label>
   <label><input id="pclick" type="checkbox" checked> 加節拍器聲</label>
+  <label>音量 <input id="pvol" type="range" min="0" max="300" value="100" style="width:110px"> <span id="pvolv">100%</span></label>
   <span id="pstat">譜出現後就可以回放，聽聽看讀出來的音和節奏對不對</span></div>
 <div id="score"></div></section>
 <section class="tabcard"><div class="tabtitle" style="display:flex;justify-content:space-between;align-items:center">
@@ -661,8 +662,8 @@ function playNote(ctx,dest,t,midi,dur){
   const o=ctx.createOscillator();o.setPeriodicWave(ctx._pw||(ctx._pw=pluckWave(ctx)));o.frequency.value=f;
   const lp=ctx.createBiquadFilter();lp.type="lowpass";lp.frequency.setValueAtTime(Math.min(8000,f*12),t);
   lp.frequency.exponentialRampToValueAtTime(Math.min(4000,f*4),t+Math.max(0.05,dur));
-  const g=ctx.createGain();g.gain.setValueAtTime(0.0001,t);g.gain.exponentialRampToValueAtTime(0.35,t+0.004);
-  g.gain.exponentialRampToValueAtTime(0.08,t+Math.max(0.01,dur));             // 撥弦後慢慢衰減
+  const g=ctx.createGain();g.gain.setValueAtTime(0.0001,t);g.gain.exponentialRampToValueAtTime(0.6,t+0.004);
+  g.gain.exponentialRampToValueAtTime(0.15,t+Math.max(0.01,dur));             // 撥弦後慢慢衰減
   g.gain.exponentialRampToValueAtTime(0.0001,t+dur+0.06);                     // 下一個音／放開時止音
   o.connect(lp).connect(g).connect(dest);o.start(t);o.stop(t+dur+0.08);
   return o;
@@ -670,29 +671,37 @@ function playNote(ctx,dest,t,midi,dur){
 function schedulePlayback(ctx,sc,t0,speed,withClick){
   // 回傳每個記號的開始時間（秒），讓畫面跟著標顏色
   const step=60/sc.bpm*4/sc.sub/speed, play=sc.play, times=[], nodes=[];
+  // 總音量 → 限幅器 → 柔性削波 → 喇叭（音量開到最大、好幾個音疊在一起也不會破音）
+  const master=ctx.createGain();master.gain.value=(+($("pvol")?$("pvol").value:100))/100;
+  const lim=ctx.createDynamicsCompressor();
+  lim.threshold.value=-6;lim.knee.value=0;lim.ratio.value=20;lim.attack.value=0.001;lim.release.value=0.1;
+  const soft=ctx.createWaveShaper(), curve=new Float32Array(2048);
+  for(let i=0;i<curve.length;i++){const x=i/(curve.length-1)*2-1;curve[i]=Math.tanh(1.5*x)/Math.tanh(1.5)*0.97}
+  soft.curve=curve;
+  master.connect(lim).connect(soft).connect(ctx.destination);
   for(let i=0;i<play.length;i++){
     const [st,du,midi,cont]=play[i];times.push(t0+st*step);
     if(midi<0||cont)continue;
     let total=du;for(let j=i+1;j<play.length&&play[j][3]===1;j++)total+=play[j][1];   // 連結線：合成一個長音
-    nodes.push(playNote(ctx,ctx.destination,t0+st*step,midi,total*step));
+    nodes.push(playNote(ctx,master,t0+st*step,midi,total*step));
   }
   if(withClick){
     const last=play.length?play[play.length-1][0]+play[play.length-1][1]:0, perBeat=sc.sub/4;
     for(let q=0;q<last;q+=perBeat){
       const src=ctx.createBufferSource();src.buffer=nb;const bp=ctx.createBiquadFilter();bp.type="bandpass";
-      bp.frequency.value=(q/perBeat)%sc.beats===0?3800:2600;const g=ctx.createGain();g.gain.value=0.5;
-      src.connect(bp).connect(g).connect(ctx.destination);src.start(t0+q*step);nodes.push(src);
+      bp.frequency.value=(q/perBeat)%sc.beats===0?3800:2600;const g=ctx.createGain();g.gain.value=0.8;
+      src.connect(bp).connect(g).connect(master);src.start(t0+q*step);nodes.push(src);
     }
   }
-  return {times,nodes,end:t0+(play.length?(play[play.length-1][0]+play[play.length-1][1])*step:0)+0.3};
+  return {times,nodes,master,end:t0+(play.length?(play[play.length-1][0]+play[play.length-1][1])*step:0)+0.3};
 }
 function marks(){return [...document.querySelectorAll("#score .abcjs-note, #score .abcjs-rest")]}
 async function startPlay(){
   if(!lastScore||!lastScore.play||!lastScore.play.length)return;
   ac=ac||new (window.AudioContext||window.webkitAudioContext)();await ac.resume();nb=nb||noiseBuf();
   const sc=lastScore, speed=+$("pspeed").value, t0=ac.currentTime+0.15;
-  const {times,nodes,end}=schedulePlayback(ac,sc,t0,speed,$("pclick").checked);
-  playing={sc,times,nodes,end,idx:-1,els:marks()};
+  const {times,nodes,master,end}=schedulePlayback(ac,sc,t0,speed,$("pclick").checked);
+  playing={sc,times,nodes,master,end,idx:-1,els:marks()};
   $("pgo").textContent="■ 停止";$("pgo").classList.add("on");
   requestAnimationFrame(playLoop);
 }
@@ -725,6 +734,10 @@ function playLoop(){
   requestAnimationFrame(playLoop);
 }
 $("pgo").addEventListener("click",()=>playing?stopPlay(true):startPlay());
+$("pvol").addEventListener("input",()=>{             // 播放中也可以直接調
+  const v=+$("pvol").value;$("pvolv").textContent=v+"%";
+  if(playing&&ac)playing.master.gain.setTargetAtTime(v/100,ac.currentTime,0.03);
+});
 
 // ---- 樂譜：abcjs 把 ABC 記譜畫成五線譜（只在內容變了才重畫）----
 let lastAbc=null;
