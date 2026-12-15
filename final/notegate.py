@@ -21,11 +21,13 @@ HARMONICS = (12, 19, 24)        # 2 倍、3 倍、4 倍頻 相對於基頻的半
 
 class NoteGate:
     def __init__(self, confirm_frames: int = 2, outlier_semitones: int = 12,
-                 outlier_frames: int = 6, context: int = 5):
+                 outlier_frames: int = 6, context: int = 5,
+                 lowest: int = 40, highest: int = 88):
         self.confirm_frames = confirm_frames        # 一般的新音：連續幾幀才確認
         self.outlier_semitones = outlier_semitones  # 0 = 關閉抗干擾
         self.outlier_frames = outlier_frames        # 離群高音：連續幾幀才確認
         self.context = context                      # 用最近幾個音當比較基準
+        self.lowest, self.highest = lowest, highest # 吉他音域 E2(40) ~ E6(88)；範圍外的音不算數
         self.recent: list[int] = []
         self.cur: int | None = None                 # 目前確認的音
         self.pend: int | None = None                # 候選新音
@@ -57,6 +59,8 @@ class NoteGate:
             self._drop_pending()
             self.cur = None
             return None
+        if not (self.lowest <= m <= self.highest):   # 超出吉他音域：不算數
+            live = False
         if not live or m == self.cur:     # 保留顯示中，或還是同一個音
             if m == self.cur:
                 self._drop_pending()

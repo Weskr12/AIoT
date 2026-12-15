@@ -72,6 +72,21 @@ def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, histor
 
 # ---------- 音訊 → 音符事件 → 把位推論 ----------
 def feed(blocks):
+    """聽音執行緒：出錯時印出錯誤並重新開始，不會讓整個程式停擺"""
+    import traceback
+    while True:
+        try:
+            _feed(blocks)
+            return
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            print("\n[聽音發生錯誤，已自動重新開始]")
+            traceback.print_exc()
+            time.sleep(0.5)
+
+
+def _feed(blocks):
     """把一連串 HOP 大小的音訊區塊送進 Tuner；偵測到新音就交給 HandTracker 推論把位"""
     tuner = T.Tuner()
     tracker = HandTracker(window=16)

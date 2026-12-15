@@ -108,6 +108,7 @@ def yin_pitch(frame: np.ndarray, sr: int = SR):
         a, b, c = dprime[tau - 1], dprime[tau], dprime[tau + 1]
         denom = a - 2 * b + c
         shift = 0.5 * (a - c) / denom if abs(denom) > 1e-12 else 0.0
+        shift = max(-1.0, min(1.0, shift))   # 插值位移限制在 ±1 個樣本內（極端情況下避免算出負週期）
     else:
         shift = 0.0
     return sr / (tau + shift), float(dprime[tau])

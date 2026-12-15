@@ -115,8 +115,17 @@ def decode(midis: list[int], gaps: list[bool] | None = None,
                 if prior[i] is not None and p != prior[i] and fixed[i] is None:
                     e += INERTIA
                 out.append(((p, s, f), e))
+        if not out and fixed[i] is not None:              # 指定的位置不合法 → 當作沒指定
+            fixed[i] = None
+            return states(i)
         return out
 
+    keep = [i for i in range(len(midis)) if candidates(midis[i])]
+    if len(keep) < len(midis):                            # 彈不出來的音不參與推論
+        sub = decode([midis[i] for i in keep], [gaps[i] for i in keep],
+                     [prior[i] for i in keep], [fixed[i] for i in keep], start_hand)
+        return sub
+    fixed = list(fixed)
     layer = states(0)
     if start_hand is not None:                            # 從指定的起始把位移過去
         layer = [(st, e + transition((start_hand, 0, 0), st)) for st, e in layer]
@@ -156,6 +165,8 @@ class HandTracker:
         return self.placements
 
     def add(self, midi: int, gap: bool = False) -> list[Placement]:
+        if not candidates(midi):                          # 超出吉他音域（例如比 E2 低）→ 忽略
+            return self.placements
         prior = [pl.hand for pl in self.placements] + [None]
         self.notes.append(midi)
         self.gaps.append(gap)
@@ -264,6 +275,15 @@ def selftest():
         early = sum(a != b for a, b in zip(shown, expect))
         print(f"  {'✓' if ok else '✗'} {title}（{early}）"
               + ("" if ok else f"\n     最後結果 {final}"))
+    # 防呆：超出吉他音域的音
+    tr = HandTracker()
+    tr.add(name_to_midi("C4"))
+    for m in (38, 37, 95):                                 # D2、C#2（比 E2 低）、B6（比 24 格高）
+        tr.add(m)
+    ok = len(tr.notes) == 1 and decode([38, 60]) and len(decode([38, 60])) == 1
+    all_ok &= bool(ok)
+    print(f"\n  {'✓' if ok else '✗'} 超出吉他音域的音（D2、C#2、B6）會被忽略，不會當掉")
+
     # 滑鼠功能
     print("\n滑鼠指定：")
     seq, expect = "D4 E4 F#4 G4 A4 B4 C5 D5", CASES[6][2]
