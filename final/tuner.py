@@ -29,8 +29,12 @@ SR = 44100          # 取樣率
 FRAME = 4096        # 每次分析的樣本數（約 93 ms，低音 E 也有 7 個週期以上）
 HOP = 2048          # 每次前進的樣本數（約每秒更新 21 次）
 FMIN, FMAX = 70.0, 400.0   # 只在吉他空弦附近找，降低八度錯誤
-YIN_THRESHOLD = 0.15
-RMS_GATE = 0.01     # 低於這個音量視為靜音
+YIN_THRESHOLD = 0.25   # YIN 門檻（越大越寬鬆，原本 0.15）
+UNVOICED_MAX = 0.5     # 谷底高於這個值就當作不是音高（原本 0.35）
+RMS_GATE = 0.001       # 音量門檻（原本 0.01；筆電麥克風收音小，要放寬）
+HOLD_SEC = 2.0         # 偵測不到之後，畫面保留上一個結果的秒數
+QUIET_RMS = 0.01       # 音量小於這個值時算「小聲」…
+QUIET_AP = 0.03        # …小聲時只接受非週期性很低（很乾淨）的結果，避免尾音被雜訊拉歪
 
 
 # ---------- YIN 音高偵測 ----------
@@ -71,7 +75,7 @@ def yin_pitch(frame: np.ndarray, sr: int = SR):
             break
     if tau is None:                      # 沒有低於門檻 → 取全域最小但標記為不可靠
         tau = tau_min + int(np.argmin(dprime[tau_min:tau_max]))
-        if dprime[tau] > 0.35:
+        if dprime[tau] > UNVOICED_MAX:
             return None, float(dprime[tau])
 
     # 4. 拋物線插值，取得小於一個樣本的精度
@@ -117,16 +121,40 @@ class Tuner:
     def __init__(self, locked=None):
         self.locked = locked
         self.history = deque(maxlen=5)   # 最近 5 次結果取中位數，指針比較不會亂跳
+        self.last = None                 # 上一個有效結果
+        self.missed = 0                  # 連續偵測不到的幀數
+        self.hold_frames = int(HOLD_SEC * SR / HOP)
+        self.rms = 0.0
 
     def process(self, frame: np.ndarray):
-        if np.sqrt(np.mean(frame ** 2)) < RMS_GATE:
-            self.history.clear()
-            return None
-        f, _ = yin_pitch(frame)
-        if f is None:
-            return None
-        self.history.append(f)
-        return float(np.median(self.history))
+        """回傳 (頻率, 狀態)；狀態 'live'＝這幀有抓到，'hold'＝暫時保留上一個結果，None＝沒聲音"""
+        self.rms = float(np.sqrt(np.mean(frame ** 2)))
+        f = None
+        if self.rms >= RMS_GATE:
+            f, ap = yin_pitch(frame)
+            if f is not None and self.rms < QUIET_RMS and ap > QUIET_AP:
+                f = None                 # 小聲又不夠乾淨 → 不更新，改用保留值
+        if f is not None:
+            # 新音跟目前結果差超過 1 個半音 → 換了一條弦，清掉舊的歷史
+            if self.history and abs(cents(f, float(np.median(self.history)))) > 100:
+                self.history.clear()
+            self.history.append(f)
+            self.last = float(np.median(self.history))
+            self.missed = 0
+            return self.last, "live"
+        self.missed += 1
+        if self.last is not None and self.missed <= self.hold_frames:
+            return self.last, "hold"
+        self.history.clear()
+        self.last = None
+        return None, None
+
+
+def level_bar(rms: float) -> str:
+    """音量條：以 dB 顯示，-60 dB ~ 0 dB 分 8 格"""
+    db = 20 * np.log10(max(rms, 1e-6))
+    n = int(np.clip((db + 60) / 60 * 8, 0, 8))
+    return "▮" * n + "▯" * (8 - n)
 
 
 # ---------- 輸入來源 ----------
@@ -142,9 +170,15 @@ def run_live(device, locked):
                 block, _ = stream.read(HOP)
                 buf = np.roll(buf, -HOP)
                 buf[-HOP:] = block[:, 0]
-                f = tuner.process(buf)
-                line = render(f, locked) if f else "  …  等待撥弦"
-                sys.stdout.write("\r" + line.ljust(78))
+                f, state = tuner.process(buf)
+                vol = f"音量 {level_bar(tuner.rms)}"
+                if state == "live":
+                    line = f"{render(f, locked)}  {vol}"
+                elif state == "hold":
+                    line = f"{render(f, locked)}  {vol} (保留)"
+                else:
+                    line = f"  …  等待撥弦  {vol}"
+                sys.stdout.write("\r" + line.ljust(100))
                 sys.stdout.flush()
         except KeyboardInterrupt:
             print("\n結束")
@@ -168,9 +202,10 @@ def run_wav(path, locked):
     data = read_wav(path)
     tuner = Tuner(locked)
     for i in range(0, len(data) - FRAME, HOP):
-        f = tuner.process(data[i:i + FRAME])
-        if f:
-            print(f"{i / SR:6.2f}s  " + render(f, locked))
+        f, state = tuner.process(data[i:i + FRAME])
+        if state == "live":
+            print(f"{i / SR:6.2f}s  " + render(f, locked)
+                  + f"  音量 {level_bar(tuner.rms)}")
 
 
 # ---------- 自我測試：加法合成撥弦音（頻率精確已知） ----------
@@ -200,8 +235,8 @@ def selftest():
             tuner = Tuner()
             est = None
             for i in range(int(0.1 * SR), int(0.8 * SR), HOP):   # 跳過起音
-                r = tuner.process(sig[i:i + FRAME])
-                est = r if r else est
+                r, state = tuner.process(sig[i:i + FRAME])
+                est = r if state == "live" else est
             err = cents(est, true_f) if est else float("nan")
             worst = max(worst, abs(err))
             print(f"{name} {detune:+3d}c  真實 {true_f:7.2f} Hz → "
@@ -216,7 +251,14 @@ if __name__ == "__main__":
     ap.add_argument("--wav", help="用 WAV 檔測試")
     ap.add_argument("--list-devices", action="store_true")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--gate", type=float, default=RMS_GATE,
+                    help=f"音量門檻，越小越敏感（預設 {RMS_GATE}）")
+    ap.add_argument("--yin", type=float, default=YIN_THRESHOLD,
+                    help=f"YIN 門檻，越大越寬鬆（預設 {YIN_THRESHOLD}）")
+    ap.add_argument("--hold", type=float, default=HOLD_SEC,
+                    help=f"聲音消失後保留顯示的秒數（預設 {HOLD_SEC}）")
     a = ap.parse_args()
+    RMS_GATE, YIN_THRESHOLD, HOLD_SEC = a.gate, a.yin, a.hold
 
     if a.list_devices:
         import sounddevice as sd
