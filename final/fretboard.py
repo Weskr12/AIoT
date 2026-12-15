@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 import tuner as T
+from position import HandTracker, candidates
 
 # ---------- 共用狀態（聽音執行緒寫入、網頁執行緒讀取） ----------
 LOCK = threading.Lock()
@@ -29,28 +30,77 @@ STATE: dict = {"state": None, "rms": 0.0}
 SEQ = [0]
 
 
-def publish(f, state, rms):
+NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+SOLFEGE = ["Do", "Do#", "Re", "Re#", "Mi", "Fa", "Fa#", "Sol", "Sol#", "La", "La#", "Si"]
+TAB_LEN = 12                 # 網頁上顯示最近幾個音的 TAB
+CONFIRM_FRAMES = 2           # 同一個新音連續出現幾幀才算「彈了一個新音」
+GAP_SEC = 1.0                # 兩個音相隔超過這個秒數（或中間有靜音）→ 視為停頓，換把位比較便宜
+RESET_SEC = 2.0              # 靜音超過這個秒數 → 當作新的一段樂句，把位推論重新開始
+
+
+def midi_name(m):
+    return f"{NAMES[m % 12]}{m // 12 - 1}", SOLFEGE[m % 12]
+
+
+def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, history=()):
     with LOCK:
         STATE.clear()
         STATE["state"] = state
         STATE["rms"] = round(float(rms), 5)
-        if f is not None:
-            name, sol, _, c = T.note_of(f)
-            STATE.update(f=round(f, 2), name=name, sol=sol, cents=round(c, 1),
-                         midi=int(round(69 + 12 * np.log2(f / 440.0))))
+        if state and note is not None:
+            name, sol = midi_name(note)
+            pl = tracker.placements
+            cur = pl[-1]
+            STATE.update(
+                f=round(f, 2), cents=round(cents, 1), name=name, sol=sol, midi=note,
+                pos=[cur.string, cur.fret], hand=cur.hand,
+                cands=[list(c) for c in candidates(note)],
+                tab=[{"name": midi_name(x.midi)[0], "s": x.string, "f": x.fret, "hand": x.hand}
+                     for x in (list(history) + pl)[-TAB_LEN:]])
         SEQ[0] += 1
 
 
-# ---------- 音訊來源 ----------
+# ---------- 音訊 → 音符事件 → 把位推論 ----------
 def feed(blocks):
-    """把一連串 HOP 大小的音訊區塊送進 Tuner，並發布結果"""
+    """把一連串 HOP 大小的音訊區塊送進 Tuner；偵測到新音就交給 HandTracker 推論把位"""
     tuner = T.Tuner()
+    tracker = HandTracker(window=16)
     buf = np.zeros(T.FRAME, dtype=np.float32)
+    cur = None                   # 目前確認的音（MIDI）
+    pend, count = None, 0        # 候選新音與連續出現次數
+    gap = True                   # 下一個音之前是否有停頓
+    frames_since_note = 0
+    gap_frames = int(GAP_SEC * T.SR / T.HOP)
+    last_f, last_c = None, 0.0
+    history = []                 # 之前樂句的結果（只顯示在 TAB 上，不再參與推論）
+    since_live = 0               # 距離上一次真的聽到音（live）的幀數；保留顯示期間也算在內
+    reset_frames = int(RESET_SEC * T.SR / T.HOP)
     for block in blocks:
         buf = np.roll(buf, -T.HOP)
         buf[-T.HOP:] = block
         f, state = tuner.process(buf)
-        publish(f, state, tuner.rms)
+        frames_since_note += 1
+        since_live = 0 if state == "live" else since_live + 1
+        if state is None:                        # 靜音：清掉目前的音，下一個音視為停頓後
+            cur, pend, count, gap = None, None, 0, True
+            if since_live > reset_frames and tracker.notes:   # 停太久 → 新的一段樂句
+                history = (history + tracker.placements)[-TAB_LEN:]
+                tracker.reset()
+            publish(tuner.rms)
+            continue
+        m = int(round(69 + 12 * np.log2(f / 440.0)))
+        if state == "live" and m != cur:
+            count = count + 1 if m == pend else 1
+            pend = m
+            if count >= CONFIRM_FRAMES:          # 確認彈了新音
+                tracker.add(m, gap or frames_since_note > gap_frames)
+                cur, pend, count, gap, frames_since_note = m, None, 0, False, 0
+        if cur is None:                          # 還沒確認任何音
+            publish(tuner.rms)
+            continue
+        if m == cur:                             # 只有跟目前的音一致時才更新頻率與偏差
+            last_f, last_c = f, (69 + 12 * np.log2(f / 440.0) - cur) * 100
+        publish(tuner.rms, state, last_f, last_c, cur, tracker, history)
 
 
 def mic_blocks(device):
@@ -77,12 +127,14 @@ def realtime(signal: np.ndarray, loop: bool):
 
 
 def demo_signal():
-    """示範：六條空弦，再彈一段跨弦的 C 大調音階"""
-    midis = [40, 45, 50, 55, 59, 64,            # 空弦 E A D G B E
-             48, 50, 52, 53, 55, 57, 59, 60,    # C3 大調音階
-             60, 62, 64, 65, 67, 69, 71, 72]    # C4 大調音階
-    parts = [T.pluck(440 * 2 ** ((m - 69) / 12), dur=0.9, seed=m) * 0.3 for m in midis]
-    parts.append(np.zeros(int(T.SR * 2.5), dtype=np.float32))   # 停一下，看保留與清除
+    """示範：開放把位 C 大調音階 → 停頓 → 12 格把位樂句（E5 G4 D5 C5 D5 E5 F5 E5）"""
+    phrases = [[48, 50, 52, 53, 55, 57, 59, 60],          # C3 ~ C4，開放把位
+               [76, 67, 74, 72, 74, 76, 77, 76]]          # 12 格把位（食指橫按 12 格）
+    parts = []
+    for ph in phrases:
+        for m in ph:
+            parts.append(T.pluck(440 * 2 ** ((m - 69) / 12), dur=0.7, seed=m) * 0.3)
+        parts.append(np.zeros(int(T.SR * 3.0), dtype=np.float32))   # 停頓（會清除畫面、換把位）
     return np.concatenate(parts).astype(np.float32)
 
 
@@ -121,6 +173,8 @@ svg{width:100%;height:auto;display:block}
 .hold .note,.hold .pos{opacity:.45}
 .idle .note,.idle .pos{opacity:.25}
 .status{font-size:14px;color:var(--mute)}
+.tabcard{margin-top:18px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px 10px}
+.tabtitle{font-size:14px;color:var(--mute);margin:0 0 4px 10px}
 </style></head>
 <body><main id="app" class="idle">
 <section class="top">
@@ -134,6 +188,8 @@ svg{width:100%;height:auto;display:block}
   </div>
 </section>
 <section class="board"><svg id="fb" viewBox="0 0 1200 250" role="img" aria-label="吉他指板"></svg></section>
+<section class="tabcard"><div class="tabtitle">最近彈的音（TAB 譜）：後面的音出現後，前面的位置可能被修正</div>
+<svg id="tab" viewBox="0 0 1200 200" role="img" aria-label="TAB 譜"></svg></section>
 </main>
 <script>
 const OPEN=[64,59,55,50,45,40];            // 1 弦（高音 E）到 6 弦（低音 E）
@@ -160,65 +216,71 @@ for(let s=1;s<=6;s++){
   const t=el("text",{x:8,y:sy(s)+5,fill:C("--mute"),"font-size":14});t.textContent=s+" "+OPEN_NAME[s-1];
 }
 for(let n=0;n<=FRETS;n++){const t=el("text",{x:cx(n),y:TOP+GAP*5+36,fill:C("--mute"),"font-size":13,"text-anchor":"middle"});t.textContent=n}
+const handG=el("g",{});                 // 左手位置框（畫在圓點下面）
 const dots=el("g",{});
+const $=id=>document.getElementById(id);
+const label=p=>`${p[0]} 弦 ${p[1]===0?"空弦":"第 "+p[1]+" 格"}`;
 
-// ---- 依音高找位置：模擬左手「把位」 ----
-// 左手一次大約涵蓋 4 格（anchor ~ anchor+3）。在範圍內的位置成本最低；
-// 空弦不用按，隨時彈得到；超出範圍就要移動手，移越遠成本越高；同樣成本時偏好低把位。
-let prev=null, anchor=1;
-function candidates(midi){const c=[];OPEN.forEach((o,i)=>{const f=midi-o;if(f>=0&&f<=FRETS)c.push({s:i+1,f})});return c}
-function cost(p){
-  if(p.f===0)return anchor<=2?0.05:0.5;   // 低把位時很常用空弦
-  if(p.f>=anchor&&p.f<=anchor+3)return 0.02*p.f;
-  const out=p.f<anchor?anchor-p.f:p.f-(anchor+3);
-  return 1+out+0.02*p.f;
+function drawHand(p,dim){
+  handG.innerHTML="";
+  if(!p)return;
+  const x0=p<=1?NUT:fx(p-1), x1=fx(Math.min(FRETS,p+3));
+  el("rect",{x:x0+2,y:TOP-12,width:x1-x0-4,height:GAP*5+24,rx:8,fill:C("--ok"),opacity:dim?0.10:0.2,
+    stroke:C("--ok"),"stroke-width":2,"stroke-dasharray":"6 4"},handG);
+  const t=el("text",{x:(x0+x1)/2,y:TOP-18,fill:C("--ok"),"font-size":13,"font-weight":600,"text-anchor":"middle"},handG);
+  t.textContent=`左手：食指第 ${p} 格`;
 }
-function pick(c){
-  if(!c.length)return null;
-  const m=c.reduce((a,b)=>cost(b)<cost(a)?b:a);
-  if(m.f>0){if(m.f<anchor)anchor=m.f;else if(m.f>anchor+3)anchor=m.f-3}
-  return m;
-}
-const label=p=>`${p.s} 弦 ${p.f===0?"空弦":"第 "+p.f+" 格"}`;
-function drawDots(c,main,dim){
+function drawDots(cands,pos,dim){
   dots.innerHTML="";
-  c.forEach(p=>{
-    const isMain=main&&p.s===main.s&&p.f===main.f;
-    el("circle",{cx:cx(p.f),cy:sy(p.s),r:isMain?15:11,fill:isMain?C("--hit"):"none",stroke:C("--alt"),
-      "stroke-width":isMain?0:2.5,opacity:(dim?0.45:1)*(isMain?1:0.7)},dots);
-    if(isMain){const t=el("text",{x:cx(p.f),y:sy(p.s)+5,fill:"#fff","font-size":13,"font-weight":700,
-      "text-anchor":"middle",opacity:dim?0.6:1},dots);t.textContent=p.f}
+  cands.forEach(c=>{
+    const main=pos&&c[0]===pos[0]&&c[1]===pos[1];
+    el("circle",{cx:cx(c[1]),cy:sy(c[0]),r:main?15:11,fill:main?C("--hit"):"none",stroke:C("--alt"),
+      "stroke-width":main?0:2.5,opacity:(dim?0.45:1)*(main?1:0.7)},dots);
+    if(main){const t=el("text",{x:cx(c[1]),y:sy(c[0])+5,fill:"#fff","font-size":13,"font-weight":700,
+      "text-anchor":"middle",opacity:dim?0.6:1},dots);t.textContent=c[1]}
   });
 }
 
-// ---- 接收即時資料 ----
-const $=id=>document.getElementById(id);
-let lastMidi=null, pendMidi=null, pendCount=0;
+// ---- TAB 譜 ----
+const tab=$("tab"), TX=70, TW=88, TT=46, TG=22;
+function drawTab(items){
+  tab.innerHTML="";
+  for(let s=1;s<=6;s++){
+    el("line",{x1:TX-10,x2:TX+TW*12,y1:TT+(s-1)*TG,y2:TT+(s-1)*TG,stroke:C("--line"),"stroke-width":1.2},tab);
+    const t=el("text",{x:20,y:TT+(s-1)*TG+5,fill:C("--mute"),"font-size":13},tab);t.textContent=s+" "+OPEN_NAME[s-1];
+  }
+  (items||[]).forEach((it,i)=>{
+    const x=TX+TW*i+TW/2, y=TT+(it.s-1)*TG, last=i===items.length-1;
+    const n=el("text",{x,y:22,fill:last?C("--hit"):C("--mute"),"font-size":13,"text-anchor":"middle",
+      "font-weight":last?700:400},tab);n.textContent=it.name;
+    el("rect",{x:x-15,y:y-11,width:30,height:22,rx:5,fill:last?C("--hit"):C("--card"),stroke:last?"none":C("--line")},tab);
+    const t=el("text",{x,y:y+5,fill:last?"#fff":C("--ink"),"font-size":14,"font-weight":600,"text-anchor":"middle"},tab);
+    t.textContent=it.f;
+    const h=el("text",{x,y:TT+5*TG+30,fill:C("--ok"),"font-size":12,"text-anchor":"middle"},tab);h.textContent="食指"+it.hand;
+  });
+}
+drawTab([]);
+
+// ---- 接收即時資料（切音符、把位推論都在 Python 端做） ----
 function update(d){
   const app=$("app");
   $("vol").style.width=Math.max(0,Math.min(100,(20*Math.log10(Math.max(d.rms,1e-6))+60)/60*100))+"%";
   if(!d.state){app.className="idle";$("note").textContent="—";$("sol").innerHTML="&nbsp;";
     $("pos").textContent="等待彈奏";$("alt").textContent="";$("hz").textContent="— Hz";$("cents").textContent="";
-    $("needle").style.opacity=0;dots.innerHTML="";lastMidi=null;anchor=1;return}   // 停頓後手回到低把位
-  // 防抖：同一個新音連續出現 2 次才換，避免撥弦瞬間的雜音把畫面和手「拉走」
-  if(d.midi!==lastMidi){
-    if(d.state!=="live")return;
-    if(d.midi===pendMidi)pendCount++;else{pendMidi=d.midi;pendCount=1}
-    if(pendCount<2&&lastMidi!==null)return;   // 還沒確定 → 整個畫面維持上一個音
-    const m=pick(candidates(d.midi));if(m)prev=m;lastMidi=d.midi;pendMidi=null;
-  }
-  app.className=d.state==="hold"?"hold":"";
+    $("needle").style.opacity=0;dots.innerHTML="";handG.innerHTML="";return}
+  const dim=d.state==="hold";
+  app.className=dim?"hold":"";
   $("note").textContent=d.name;$("sol").textContent=d.sol;
   $("hz").textContent=d.f.toFixed(2)+" Hz";
   $("cents").textContent=(d.cents>=0?"+":"")+d.cents.toFixed(1)+" cents";
   const nd=$("needle");nd.style.opacity=1;nd.style.left=(50+Math.max(-50,Math.min(50,d.cents)))+"%";
   nd.style.background=Math.abs(d.cents)<=5?C("--ok"):C("--hit");
-  const c=candidates(d.midi);
-  const main=c.find(p=>prev&&p.s===prev.s&&p.f===prev.f)||null;
-  drawDots(c,main,d.state==="hold");
-  $("pos").textContent=main?label(main):"超出指板範圍";
-  const others=c.filter(p=>p!==main).map(label);
+  drawHand(d.hand,dim);
+  drawDots(d.cands,d.pos,dim);
+  $("pos").textContent=label(d.pos);
+  const others=d.cands.filter(c=>!(c[0]===d.pos[0]&&c[1]===d.pos[1])).map(label);
   $("alt").textContent=others.length?"其他可能："+others.join("、"):"";
+  drawTab(d.tab);
 }
 function connect(){
   const es=new EventSource("/events");
