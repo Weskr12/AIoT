@@ -184,8 +184,9 @@ class Tuner:
             if f is not None and self.rms < QUIET_RMS and ap > QUIET_AP:
                 f = None                 # 小聲又不夠乾淨 → 不更新，改用保留值
         if f is not None:
-            # 新音跟目前結果差超過 1 個半音 → 換了一條弦，清掉舊的歷史
-            if self.history and abs(cents(f, float(np.median(self.history)))) > 100:
+            # 新音跟目前結果差超過 60 cents → 換了一個音，清掉舊的歷史
+            # （原本是 100 cents，結果剛好差半音的換音會被中位數卡住、漏掉）
+            if self.history and abs(cents(f, float(np.median(self.history)))) > 60:
                 self.history.clear()
             self.history.append(f)
             self.last = float(np.median(self.history))

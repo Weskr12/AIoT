@@ -23,8 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 import tuner as T
-from knockfilter import KnockFilter, knock
-from notegate import NoteGate
+from detector import NoteDetector
+from knockfilter import knock
 from position import HandTracker, candidates
 
 # ---------- 共用狀態（聽音執行緒寫入、網頁執行緒讀取） ----------
@@ -36,13 +36,14 @@ CMDS: "queue.Queue[dict]" = queue.Queue()   # 網頁送來的滑鼠指令，交�
 
 NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 SOLFEGE = ["Do", "Do#", "Re", "Re#", "Mi", "Fa", "Fa#", "Sol", "Sol#", "La", "La#", "Si"]
-TAB_LEN = 12                 # 網頁上顯示最近幾個音的 TAB
+TAB_LEN = 48                 # 網頁上顯示最近幾個音的 TAB（每列 16 個，最多 3 列）
 CONFIRM_FRAMES = 2           # 同一個新音連續出現幾幀才算「彈了一個新音」
 GAP_SEC = 1.0                # 兩個音相隔超過這個秒數（或中間有靜音）→ 視為停頓，換把位比較便宜
 RESET_SEC = 2.0              # 靜音超過這個秒數 → 當作新的一段樂句，把位推論重新開始
 OUTLIER_SEMITONES = 12       # 抗干擾：比最近的音高出超過幾個半音算離群（0 = 關閉）
 OUTLIER_SEC = 0.28           # 抗干擾：離群的高音要持續多久才接受（撐不到就忽略）
 ANCHOR_SEC = 60.0            # 滑鼠鎖定食指位置的時效：這麼久沒在那個把位彈任何音才自動解除
+LEVEL_DROP_DB = 20.0         # 新音不能比最近彈的音小這麼多 dB（過濾小聲的背景聲音；0 = 關閉）
 KNOCK_FILTER = True          # 敲擊過濾：泛音太少或衰減太快（像敲到琴體）的聲音不算數
 DEBUG = False                # 在終端機印出每次判斷的理由
 
@@ -64,6 +65,10 @@ def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, histor
         if gate is not None and gate.ignored:
             STATE["ignored"] = len(gate.ignored)
             STATE["ignored_last"] = midi_name(gate.ignored[-1])[0]
+        if not state:                    # 靜音時也送出完整紀錄（之前的樂句＋這段樂句）
+            pl = list(history) + (tracker.placements if tracker is not None else [])
+            STATE["tab"] = [{"name": midi_name(x.midi)[0], "s": x.string, "f": x.fret, "hand": x.hand}
+                            for x in pl[-TAB_LEN:]]
         if state and note is not None:
             name, sol = midi_name(note)
             pl = tracker.placements
@@ -94,24 +99,23 @@ def feed(blocks):
 
 
 def _feed(blocks):
-    """把一連串 HOP 大小的音訊區塊送進 Tuner；偵測到新音就交給 HandTracker 推論把位"""
-    tuner = T.Tuner()
+    """音訊 → NoteDetector（音高、撥弦、敲擊過濾、新音判斷）→ HandTracker（把位推論）→ 網頁"""
+    det = NoteDetector(knock_filter=KNOCK_FILTER, level_drop_db=LEVEL_DROP_DB,
+                       confirm_frames=CONFIRM_FRAMES, outlier_semitones=OUTLIER_SEMITONES,
+                       outlier_frames=max(CONFIRM_FRAMES, round(OUTLIER_SEC * T.SR / T.HOP)))
+    gate = det.gate
     tracker = HandTracker(window=16)
-    gate = NoteGate(confirm_frames=CONFIRM_FRAMES, outlier_semitones=OUTLIER_SEMITONES,
-                    outlier_frames=max(CONFIRM_FRAMES, round(OUTLIER_SEC * T.SR / T.HOP)))
-    kf = KnockFilter(T.SR, enabled=KNOCK_FILTER)
     knocks, since_rej = 0, 999   # 擋掉的敲擊／雜音次數（0.3 秒內連續擋掉的只算一次）
     rej_frames = int(0.3 * T.SR / T.HOP)
-    buf = np.zeros(T.FRAME, dtype=np.float32)
     cur = None                   # 目前確認的音（MIDI）
     gap = True                   # 下一個音之前是否有停頓
     frames_since_note = 0
     gap_frames = int(GAP_SEC * T.SR / T.HOP)
     last_f, last_c = None, 0.0
     history = []                 # 之前樂句的結果（只顯示在 TAB 上，不再參與推論）
-    since_live = 0               # 距離上一次真的聽到音（live）的幀數；保留顯示期間也算在內
+    since_live = 0               # 距離上一次「真的琴弦聲」的幀數（被擋掉的聲音不算）
     reset_frames = int(RESET_SEC * T.SR / T.HOP)
-    frame_no, anchor_last = 0, 0                 # 食指鎖定：最後一次「在鎖定的把位彈音」或點擊的幀
+    frame_no, anchor_last = 0, 0 # 食指鎖定：最後一次「在鎖定的把位彈音」或點擊的幀
     anchor_frames = int(ANCHOR_SEC * T.SR / T.HOP)
 
     def anchor_info():
@@ -127,13 +131,20 @@ def _feed(blocks):
         gate.new_phrase()
 
     def handle_clicks():
-        """處理網頁的滑鼠指令：彈奏中→固定目前這個音；沒在彈→設定起始把位"""
+        """處理網頁的滑鼠指令：彈奏中→固定目前這個音；沒在彈→鎖定食指位置；也可以解除鎖定、清除紀錄"""
         nonlocal history, anchor_last
         while not CMDS.empty():
             cmd = CMDS.get_nowait()
             if cmd.get("clear"):
                 tracker.set_anchor(None)
                 cmd["reply"] = "已解除食指鎖定"
+                cmd["event"].set()
+                continue
+            if cmd.get("clear_history"):
+                history = []
+                tracker.reset()
+                gate.new_phrase()
+                cmd["reply"] = "已清除紀錄"
                 cmd["event"].set()
                 continue
             st, fr = cmd["s"], cmd["f"]
@@ -160,66 +171,61 @@ def _feed(blocks):
                 cmd["reply"] = f"下一段從這裡開始{lock}"
             cmd["event"].set()
 
+    def idle_publish(rms):
+        publish(rms, start_hand=None if tracker.notes else tracker.start_hand, gate=gate,
+                knocks=knocks, anchor=anchor_info(), history=history, tracker=tracker)
+
     for block in blocks:
         frame_no += 1
+        t_now = frame_no * T.HOP / T.SR
         handle_clicks()
         if tracker.anchor is not None and frame_no - anchor_last > anchor_frames:
             tracker.set_anchor(None)                 # 太久沒在鎖定的把位彈 → 自動解除
             if DEBUG:
-                print(f"[解除] 食指鎖定（{int(ANCHOR_SEC)} 秒沒在那個把位彈）")
-        buf = np.roll(buf, -T.HOP)
-        buf[-T.HOP:] = block
-        f, state = tuner.process(buf)
+                print(f"{t_now:7.2f}s [解除] 食指鎖定（{int(ANCHOR_SEC)} 秒沒在那個把位彈）")
+        fr = det.push(block)
         frames_since_note += 1
-        since_live += 1              # 距離上一次「真的琴弦聲」的幀數（被擋掉的敲擊不算）
-        if state is None:                        # 靜音：清掉目前的音，下一個音視為停頓後
-            kf.silence()
-            since_rej += 1
-            gate.step(None, False)
+        since_live += 1
+        since_rej += 1
+        if fr.rejected:                              # 被擋掉的聲音（敲擊、背景聲）
+            if since_rej > rej_frames:
+                knocks += 1
+            if DEBUG:
+                print(f"{t_now:7.2f}s [擋掉] {midi_name(fr.m)[0]:<4} {fr.f:7.1f} Hz：{fr.rejected}")
+            since_rej = 0
+        if fr.state is None:                         # 靜音
             cur, gap = None, True
             if since_live > reset_frames and tracker.notes:   # 停太久 → 新的一段樂句
                 end_phrase()
-            publish(tuner.rms, start_hand=None if tracker.notes else tracker.start_hand, gate=gate,
-                    knocks=knocks, anchor=anchor_info())
+            idle_publish(fr.rms)
             continue
-        m = int(round(69 + 12 * np.log2(f / 440.0)))
-        live = state == "live"
-        since_rej += 1
-        if live:                                 # 敲擊過濾：不像琴弦的聲音不算數
-            ok, why = kf.is_string(buf, f, m, tuner.rms, gate.cur)
-            if not ok:
-                gate.reject()
-                live = False
-                if since_rej > rej_frames:
-                    knocks += 1
-                if DEBUG:
-                    print(f"[擋掉] {midi_name(m)[0]:<4} {f:7.1f} Hz：{why}")
-                since_rej = 0
-        if live:
+        if fr.live:
             since_live = 0
         elif since_live > reset_frames and tracker.notes:
-            # 2 秒以上沒有真的琴弦聲（中間只有被擋掉的敲擊、或殘響）→ 這段樂句結束
+            # 2 秒以上沒有真的琴弦聲（中間只有被擋掉的聲音、或殘響）→ 這段樂句結束
             end_phrase()
             gate.step(None, False)
             cur, gap = None, True
-            publish(tuner.rms, start_hand=tracker.start_hand, gate=gate, knocks=knocks, anchor=anchor_info())
+            idle_publish(fr.rms)
             continue
-        new = gate.step(m, live)                 # 確認新音＋抗干擾（離群高音要撐夠久）
-        if new is not None and DEBUG:
-            print(f"[新音] {midi_name(new)[0]:<4} {f:7.1f} Hz")
-        if new is not None:
-            tracker.add(new, gap or frames_since_note > gap_frames)
+        if fr.new is not None:
+            if DEBUG:
+                print(f"{t_now:7.2f}s [新音] {midi_name(fr.new)[0]:<4} {fr.f:7.1f} Hz  "
+                      f"（{gate.last_reason}；通量 {det.onset.last_flux:.2f}、音量 {20 * np.log10(max(fr.rms, 1e-9)):.0f} dB）")
+            tracker.add(fr.new, gap or frames_since_note > gap_frames)
             if tracker.anchor is not None and tracker.placements[-1].hand == tracker.anchor:
                 anchor_last = frame_no               # 在鎖定的把位彈了音 → 時效重新計算
             gap, frames_since_note = False, 0
         cur = gate.cur
-        if cur is None:                          # 還沒確認任何音
-            publish(tuner.rms, start_hand=None if tracker.notes else tracker.start_hand, gate=gate,
-                    knocks=knocks, anchor=anchor_info())
+        if cur is None or not tracker.notes:         # 還沒確認任何音
+            idle_publish(fr.rms)
             continue
-        if m == cur:                             # 只有跟目前的音一致時才更新頻率與偏差
-            last_f, last_c = f, (69 + 12 * np.log2(f / 440.0) - cur) * 100
-        publish(tuner.rms, state, last_f, last_c, cur, tracker, history, gate=gate, knocks=knocks, anchor=anchor_info())
+        if fr.m == cur:                              # 只有跟目前的音一致時才更新頻率與偏差
+            last_f, last_c = fr.f, (fr.mf - cur) * 100
+        if last_f is None:
+            last_f = fr.f
+        publish(fr.rms, fr.state, last_f, last_c, cur, tracker, history, gate=gate, knocks=knocks,
+                anchor=anchor_info())
 
 
 def mic_blocks(device):
@@ -229,6 +235,22 @@ def mic_blocks(device):
         while True:
             block, _ = stream.read(T.HOP)
             yield block[:, 0]
+
+
+def recording(blocks, path):
+    """一邊把聲音交給偵測，一邊錄成 16-bit WAV（每 46 ms 寫一次，程式中斷也保得住已錄的部分）"""
+    import wave
+    w = wave.open(path, "wb")
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(T.SR)
+    print(f"錄音中：{path}")
+    try:
+        for block in blocks:
+            w.writeframes((np.clip(block, -1, 1) * 32767).astype(np.int16).tobytes())
+            yield block
+    finally:
+        w.close()
 
 
 def realtime(signal: np.ndarray, loop: bool):
@@ -308,7 +330,7 @@ svg{width:100%;height:auto;display:block}
 #fb{cursor:pointer}
 .hint{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--mute);margin:6px 10px 0}
 #toast{color:var(--ok);font-weight:600;transition:opacity .3s}
-#unlock{font:inherit;font-size:13px;padding:3px 10px;border-radius:8px;border:1px solid var(--ok);
+#unlock,.btn{font:inherit;font-size:13px;padding:3px 10px;border-radius:8px;border:1px solid var(--ok);
   background:transparent;color:var(--ok);cursor:pointer}
 #ign,#knk{transition:color .3s}#ign.flash,#knk.flash{color:var(--hit);font-weight:600}
 </style></head>
@@ -328,8 +350,10 @@ svg{width:100%;height:auto;display:block}
 <div class="hint"><span>滑鼠：彈奏中點空心圓 → 固定目前的音，並把食指鎖定在那一格；沒在彈時點任一格 → 鎖定食指位置。
 在鎖定的把位彈音就一直有效，太久沒在那裡彈才自動解除。</span>
 <span><button id="unlock" style="display:none">解除鎖定</button> <span id="toast"></span></span></div></section>
-<section class="tabcard"><div class="tabtitle">最近彈的音（TAB 譜）：後面的音出現後，前面的位置可能被修正</div>
-<svg id="tab" viewBox="0 0 1200 200" role="img" aria-label="TAB 譜"></svg></section>
+<section class="tabcard"><div class="tabtitle" style="display:flex;justify-content:space-between;align-items:center">
+<span>最近彈的音（TAB 譜，最多 48 個）<span id="tabcount"></span>：後面的音出現後，前面的位置可能被修正</span>
+<button id="clearTab" class="btn">清除紀錄</button></div>
+<svg id="tab" viewBox="0 0 1200 180" role="img" aria-label="TAB 譜"></svg></section>
 </main>
 <script>
 const OPEN=[64,59,55,50,45,40];            // 1 弦（高音 E）到 6 弦（低音 E）
@@ -396,6 +420,7 @@ async function post(body){
 }
 svg.addEventListener("click",e=>{const c=cellAt(e);if(c)post(c)});
 $("unlock").addEventListener("click",()=>post({clear:true}));
+$("clearTab").addEventListener("click",()=>{post({clear_history:true});drawTab([])});
 function drawDots(cands,pos,dim){
   dots.innerHTML="";
   cands.forEach(c=>{
@@ -407,23 +432,31 @@ function drawDots(cands,pos,dim){
   });
 }
 
-// ---- TAB 譜 ----
-const tab=$("tab"), TX=70, TW=88, TT=46, TG=22;
+// ---- TAB 譜：最多 48 個音，每列 16 個 ----
+const tab=$("tab"), TX=62, PER=16, TW=(1200-TX-16)/PER, TG=20, RH=TG*5+78;
 function drawTab(items){
+  items=items||[];
+  const rows=Math.max(1,Math.ceil(items.length/PER));
+  tab.setAttribute("viewBox",`0 0 1200 ${rows*RH}`);
   tab.innerHTML="";
-  for(let s=1;s<=6;s++){
-    el("line",{x1:TX-10,x2:TX+TW*12,y1:TT+(s-1)*TG,y2:TT+(s-1)*TG,stroke:C("--line"),"stroke-width":1.2},tab);
-    const t=el("text",{x:20,y:TT+(s-1)*TG+5,fill:C("--mute"),"font-size":13},tab);t.textContent=s+" "+OPEN_NAME[s-1];
+  for(let r=0;r<rows;r++){
+    const top=r*RH+40;
+    for(let s=1;s<=6;s++){
+      el("line",{x1:TX-8,x2:TX+TW*PER,y1:top+(s-1)*TG,y2:top+(s-1)*TG,stroke:C("--line"),"stroke-width":1.2},tab);
+      const t=el("text",{x:14,y:top+(s-1)*TG+5,fill:C("--mute"),"font-size":12},tab);t.textContent=s+" "+OPEN_NAME[s-1];
+    }
   }
-  (items||[]).forEach((it,i)=>{
-    const x=TX+TW*i+TW/2, y=TT+(it.s-1)*TG, last=i===items.length-1;
-    const n=el("text",{x,y:22,fill:last?C("--hit"):C("--mute"),"font-size":13,"text-anchor":"middle",
+  items.forEach((it,i)=>{
+    const r=Math.floor(i/PER), c=i%PER, top=r*RH+40;
+    const x=TX+TW*c+TW/2, y=top+(it.s-1)*TG, last=i===items.length-1;
+    const n=el("text",{x,y:top-16,fill:last?C("--hit"):C("--mute"),"font-size":12,"text-anchor":"middle",
       "font-weight":last?700:400},tab);n.textContent=it.name;
-    el("rect",{x:x-15,y:y-11,width:30,height:22,rx:5,fill:last?C("--hit"):C("--card"),stroke:last?"none":C("--line")},tab);
-    const t=el("text",{x,y:y+5,fill:last?"#fff":C("--ink"),"font-size":14,"font-weight":600,"text-anchor":"middle"},tab);
+    el("rect",{x:x-14,y:y-10,width:28,height:20,rx:5,fill:last?C("--hit"):C("--card"),stroke:last?"none":C("--line")},tab);
+    const t=el("text",{x,y:y+5,fill:last?"#fff":C("--ink"),"font-size":13,"font-weight":600,"text-anchor":"middle"},tab);
     t.textContent=it.f;
-    const h=el("text",{x,y:TT+5*TG+30,fill:C("--ok"),"font-size":12,"text-anchor":"middle"},tab);h.textContent="食指"+it.hand;
+    const h=el("text",{x,y:top+5*TG+24,fill:C("--ok"),"font-size":11,"text-anchor":"middle"},tab);h.textContent="食"+it.hand;
   });
+  $("tabcount").textContent=items.length?`（${items.length} 個音）`:"";
 }
 drawTab([]);
 
@@ -447,6 +480,7 @@ function update(d){
   if(!d.state){app.className="idle";$("note").textContent="—";$("sol").innerHTML="&nbsp;";
     $("pos").textContent="等待彈奏";$("alt").textContent="";$("hz").textContent="— Hz";$("cents").textContent="";
     $("needle").style.opacity=0;dots.innerHTML="";
+    drawTab(d.tab||[]);
     if(d.anchor)drawHand(d.anchor,true,lock);
     else if(d.start_hand)drawHand(d.start_hand,true,`起始把位：食指第 ${d.start_hand} 格`);else handG.innerHTML="";
     return}
@@ -488,6 +522,8 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(n) or b"{}")
             if data.get("clear"):
                 cmd = {"clear": True, "event": threading.Event(), "reply": None}
+            elif data.get("clear_history"):
+                cmd = {"clear_history": True, "event": threading.Event(), "reply": None}
             else:
                 cmd = {"s": int(data["s"]), "f": int(data["f"]), "event": threading.Event(), "reply": None}
         except (ValueError, KeyError):
@@ -535,7 +571,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global OUTLIER_SEMITONES, OUTLIER_SEC, KNOCK_FILTER, DEBUG, ANCHOR_SEC
+    global OUTLIER_SEMITONES, OUTLIER_SEC, KNOCK_FILTER, DEBUG, ANCHOR_SEC, LEVEL_DROP_DB
     ap = argparse.ArgumentParser(description="吉他指板即時顯示")
     ap.add_argument("--device", type=int, default=None, help="麥克風裝置編號")
     ap.add_argument("--demo", action="store_true", help="播放內建示範旋律，不用麥克風")
@@ -550,6 +586,9 @@ def main():
     ap.add_argument("--anchor-sec", type=float, default=ANCHOR_SEC,
                     help=f"滑鼠鎖定食指位置的時效：幾秒沒在那個把位彈才自動解除（預設 {int(ANCHOR_SEC)}）")
     ap.add_argument("--no-knock-filter", action="store_true", help="關閉敲擊過濾")
+    ap.add_argument("--level-db", type=float, default=LEVEL_DROP_DB,
+                    help=f"新音不能比最近彈的音小幾 dB（過濾小聲的背景聲音，0 = 關閉；預設 {int(LEVEL_DROP_DB)}）")
+    ap.add_argument("--record", metavar="FILE.wav", help="把收到的聲音錄成 WAV 檔（回報問題用）")
     ap.add_argument("--debug", action="store_true", help="在終端機印出每次擋掉／接受的理由")
     ap.add_argument("--no-browser", action="store_true", help="不要自動打開瀏覽器")
     a = ap.parse_args()
@@ -557,6 +596,7 @@ def main():
     OUTLIER_SEMITONES, OUTLIER_SEC = a.outlier, a.outlier_ms / 1000
     KNOCK_FILTER, DEBUG = not a.no_knock_filter, a.debug
     ANCHOR_SEC = a.anchor_sec
+    LEVEL_DROP_DB = a.level_db
 
     if a.demo:
         source = realtime(demo_signal(), loop=True)
@@ -564,6 +604,8 @@ def main():
         source = realtime(T.read_wav(a.wav), loop=True)
     else:
         source = mic_blocks(a.device)
+    if a.record:
+        source = recording(source, a.record)
     threading.Thread(target=feed, args=(source,), daemon=True).start()
 
     server = ThreadingHTTPServer((a.host, a.port), Handler)

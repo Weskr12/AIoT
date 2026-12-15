@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""
+音符偵測流程：每 46 ms 一幀
+  音訊 → YIN 音高（tuner）→ 撥弦偵測（音量突然上升）→ 敲擊過濾（泛音、衰減）→ 新音判斷（遲滯、撥弦、間隔、離群）
+
+時間尺度（44.1 kHz、每幀前進 2048 點）：
+  每 46 ms 分析一次，每次看最近 93 ms 的聲音
+  有撥弦動作的新音：連續 2 幀（約 93 ms）確認
+  沒有撥弦動作的音高變化（搥弦、滑音、尾音飄移、雜音）：要穩定 4 幀（約 185 ms）
+  兩個不同的音之間至少相隔 2 幀（約 93 ms）；同一個音重撥至少相隔 4 幀（約 185 ms）
+  音量：新音不能比最近彈的音小 level_drop_db 以上（預設 20 dB，約小 10 倍）——
+        過濾比吉他小聲很多的背景聲音（市電嗡嗡聲、風扇、遠處說話、電視）；停頓越久門檻越寬鬆
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+import tuner as T
+from knockfilter import KnockFilter
+from notegate import NoteGate, OnsetDetector
+
+
+@dataclass
+class Frame:
+    f: float | None          # 這幀的頻率（保留顯示時是上一個值）
+    state: str | None        # "live"、"hold" 或 None（靜音）
+    mf: float | None         # 連續的 MIDI 值
+    m: int | None            # 量化後的音（有遲滯）
+    live: bool               # 這幀算數（真的抓到音高、而且不像雜音）
+    new: int | None          # 確認了新音就是它
+    rejected: str            # 被敲擊過濾擋掉的理由（沒擋就是空字串）
+    onset: bool              # 偵測到撥弦動作
+    rms: float
+
+
+class NoteDetector:
+    def __init__(self, knock_filter: bool = True, level_drop_db: float = 20.0, **gate_kwargs):
+        self.level_drop_db = level_drop_db      # 0 = 關閉音量比較
+        self.note_db = None                     # 最近彈的音的音量（dB），停頓時每秒降 3 dB
+        self.tuner = T.Tuner()
+        self.kf = KnockFilter(T.SR, knock_filter)
+        self.onset = OnsetDetector(T.SR)
+        self.gate = NoteGate(**gate_kwargs)
+        self.buf = np.zeros(T.FRAME, dtype=np.float32)
+        self.harm_hist: list[float] = []        # 目前這個音的泛音能量（最近幾幀）
+        self.harm_note = None
+
+    def _harmonic_rise(self) -> float:
+        """目前確認的音，自己的泛音能量比前幾幀最低點高出幾 dB（判斷重撥用）"""
+        cur = self.gate.cur
+        if cur is None:
+            self.harm_hist, self.harm_note = [], None
+            return 0.0
+        if cur != self.harm_note:
+            self.harm_hist, self.harm_note = [], cur
+        db = self.onset.harmonic_db(440 * 2 ** ((cur - 69) / 12))
+        rise = db - min(self.harm_hist) if self.harm_hist else 0.0
+        self.harm_hist = (self.harm_hist + [db])[-3:]
+        return rise
+
+    def push(self, block: np.ndarray) -> Frame:
+        self.buf = np.roll(self.buf, -T.HOP)
+        self.buf[-T.HOP:] = block
+        f, state = self.tuner.process(self.buf)
+        rms = self.tuner.rms
+        onset = self.onset.step(self.buf, rms) and rms >= T.RMS_GATE
+        if f is None:
+            self.kf.silence()
+            self.gate.step(None, False, onset)
+            return Frame(None, None, None, None, False, None, "", onset, rms)
+        mf = 69 + 12 * np.log2(f / 440.0)
+        m = self.gate.quantize(mf)
+        live, why = state == "live", ""
+        db = 20 * np.log10(max(rms, 1e-9))
+        if self.note_db is not None:
+            self.note_db -= 3.0 * T.HOP / T.SR               # 停頓越久，門檻越寬鬆
+        if live and m != self.gate.cur and self.level_drop_db > 0 and self.note_db is not None \
+                and db < self.note_db - self.level_drop_db:
+            self.gate.reject()                                # 比最近彈的音小太多 → 背景聲音
+            live, why = False, f"音量 {db:.0f} dB，比最近彈的音小 {self.note_db - db:.0f} dB"
+        if live:
+            ok, reason = self.kf.is_string(self.buf, f, m, rms, self.gate.cur)
+            if not ok:
+                self.gate.reject()
+                live, why = False, reason
+        new = self.gate.step(mf, live, onset, self._harmonic_rise())
+        if live and (new is not None or (m == self.gate.cur and self.gate.since_note <= 2)):
+            # 記錄新音剛撥下去那幾幀的最大音量
+            self.note_db = db if new is not None or self.note_db is None else max(self.note_db, db)
+        return Frame(f, state, mf, m, live, new, why, onset, rms)
+
+
+# ---------- 測試：會「爆音」的情境，新舊判斷規則對照 ----------
+OLD = dict(hysteresis=0.0, stable_frames=2, refractory_frames=0, repluck=False, level_drop_db=0)  # 修改前的規則
+
+
+def detect(sig, **kw):
+    d = NoteDetector(**kw)
+    old_onset = kw == OLD
+    notes = []
+    for i in range(0, len(sig) - T.HOP, T.HOP):
+        fr = d.push(sig[i:i + T.HOP])
+        if fr.new is not None:
+            notes.append(fr.new)
+    return notes
+
+
+def tone(freq_fn, dur, decay=1.2, harmonics=10, seed=0):
+    """頻率會隨時間變的撥弦音（用來做抖音、飄移、搥弦）：freq_fn(t) 回傳每個時間點的頻率"""
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(T.SR * dur)) / T.SR
+    f = freq_fn(t)
+    phase = 2 * np.pi * np.cumsum(f) / T.SR
+    out = np.zeros_like(t)
+    for k in range(1, harmonics + 1):
+        out += (1 / k) * np.exp(-(decay + 0.6 * k) * t) * np.sin(k * phase + rng.uniform(0, 6))
+    return (out / np.abs(out).max() * 0.3).astype(np.float32)
+
+
+def hz(m, cents=0.0):
+    return 440 * 2 ** ((m - 69 + cents / 100) / 12)
+
+
+def selftest():
+    rng = np.random.default_rng(3)
+    sr = T.SR
+    noise = lambda n, a: (a * rng.standard_normal(n)).astype(np.float32)
+    cases = []
+
+    # 1) 弦調得偏高 45 cents，加上一點抖音 → 音高在兩個半音中間來回
+    s = tone(lambda t: hz(45, 45 + 8 * np.sin(2 * np.pi * 5 * t)), 2.5, decay=0.4)
+    cases.append(("音在兩個半音中間（A2 偏高 45 cents＋抖音）", s + noise(len(s), .002), [45, 46]))
+
+    # 2) 尾音飄移：撥下去偏高 40 cents，衰減時慢慢往下飄 90 cents
+    s = tone(lambda t: hz(57, 40 - 90 * np.minimum(t / 2.0, 1)), 2.5, decay=0.5)
+    cases.append(("尾音音高飄移（A3 +40 → −50 cents）", s + noise(len(s), .002), [57]))
+
+    # 3) 小雜音：兩個音中間 1.5 秒的環境雜音（帶通的嗡嗡聲＋隨機雜音）
+    t = np.arange(int(sr * 1.5)) / sr
+    hum = 0.004 * np.sin(2 * np.pi * 120 * t) * (1 + 0.5 * np.sin(2 * np.pi * 0.7 * t))
+    s = np.concatenate([T.pluck(hz(64), 0.6, seed=1) * 0.3, (hum + 0.004 * rng.standard_normal(len(t))).astype(np.float32),
+                        T.pluck(hz(67), 0.6, seed=2) * 0.3])
+    cases.append(("兩個音中間有小雜音（嗡嗡聲＋雜訊）", s, [64, 67]))
+
+    # 4) 快速音階：每個音 0.15 秒（約每秒 6.7 個音）
+    mel = [60, 62, 64, 65, 67, 69, 71, 72, 71, 69, 67, 65, 64, 62, 60]
+    s = np.concatenate([T.pluck(hz(m), 0.15, seed=m) * 0.3 for m in mel])
+    cases.append(("快速音階（每個音 0.15 秒）", s + noise(len(s), .002), mel))
+
+    # 5) 搥弦／勾弦：音高改變但沒有新的撥弦動作，每個音 0.3 秒
+    seq = [57, 59, 60, 59, 57]
+    edges = np.arange(1, len(seq)) * 0.3
+    s = tone(lambda t: hz(np.array(seq)[np.searchsorted(edges, t, side="right")]), 1.5, decay=0.3)
+    cases.append(("搥弦／勾弦（沒有新的撥弦，每個音 0.3 秒）", s + noise(len(s), .002), seq))
+
+    # 6) 同一個音連續撥 4 次
+    s = np.concatenate([T.pluck(hz(64), 0.4, seed=i) * 0.3 for i in range(4)])
+    cases.append(("同一個音連續撥 4 次（E4 E4 E4 E4）", s + noise(len(s), .002), [64, 64, 64, 64]))
+
+    # 7) 背景人聲（音高一直滑動、一個一個音節，比吉他小 20 dB）
+    t = np.arange(int(sr * 3.0)) / sr
+    f0 = 150 + 60 * np.sin(2 * np.pi * 0.8 * t) + 30 * np.sin(2 * np.pi * 2.3 * t)
+    ph = 2 * np.pi * np.cumsum(f0) / sr
+    v = sum((1 / k) * np.sin(k * ph) for k in range(1, 12))
+    env = np.convolve((np.sin(2 * np.pi * 3.2 * t) > 0.2).astype(float), np.ones(400) / 400, "same")
+    v = (0.008 * v * env / np.abs(v).max()).astype(np.float32)
+    s = np.concatenate([T.pluck(hz(60), 0.8, seed=1) * 0.3, v, T.pluck(hz(64), 0.8, seed=2) * 0.3])
+    cases.append(("背景人聲（音高一直滑動，比吉他小 20 dB 以上）", s + noise(len(s), .001), [60, 64]))
+
+    # 8) 市電嗡嗡聲（60 Hz 的倍頻 120、180、240… Hz），在兩個音中間
+    t = np.arange(int(sr * 2.0)) / sr
+    hum = sum(0.006 / k * np.sin(2 * np.pi * 60 * k * t + k) for k in range(2, 8)).astype(np.float32)
+    s = np.concatenate([T.pluck(hz(57), 0.8, seed=5) * 0.3, hum, T.pluck(hz(59), 0.8, seed=6) * 0.3])
+    cases.append(("市電嗡嗡聲（60 Hz 倍頻）在兩個音中間", s + noise(len(s), .002), [57, 59]))
+
+    names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    nm = lambda ms: " ".join(f"{names[m % 12]}{m // 12 - 1}" for m in ms) or "（無）"
+    ok_all = True
+    for title, sig, want in cases:
+        sig = np.concatenate([sig, np.zeros(sr // 2, np.float32)])
+        old, new = detect(sig, **OLD), detect(sig)
+        good = new == want or (title.startswith("音在兩個半音") and len(new) == 1)
+        ok_all &= good
+        print(f"{'✓' if good else '✗'} {title}")
+        print(f"    修改前 {len(old):>2} 個音：{nm(old)}")
+        print(f"    修改後 {len(new):>2} 個音：{nm(new)}")
+    print(f"\n{'全部通過' if ok_all else '有測試沒過'}")
+    return ok_all
+
+
+if __name__ == "__main__":
+    selftest()
