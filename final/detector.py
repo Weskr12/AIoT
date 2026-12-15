@@ -33,6 +33,9 @@ class Frame:
     rejected: str            # 被敲擊過濾擋掉的理由（沒擋就是空字串）
     onset: bool              # 偵測到撥弦動作
     rms: float
+    t: float = 0.0           # 這一幀最新一個樣本的時間（秒，從開始收音算起）
+    onset_time: float | None = None   # 新音的撥弦時間（秒）
+    released: bool = False   # 目前的音放開了（音量掉到很小，或比剛撥時小 35 dB 以上）
 
 
 class NoteDetector:
@@ -46,6 +49,11 @@ class NoteDetector:
         self.buf = np.zeros(T.FRAME, dtype=np.float32)
         self.harm_hist: list[float] = []        # 目前這個音的泛音能量（最近幾幀）
         self.harm_note = None
+        self.n = 0                              # 已處理的幀數
+        self.raw = np.zeros(T.HOP * 8, dtype=np.float32)   # 最近約 0.37 秒的原始波形（精修撥弦時間用）
+        self.last_onset = -1.0                  # 上一個音的撥弦時間
+        self.sounding = False                   # 目前有沒有音在響（給「放開」判斷）
+        self.quiet = 0                          # 連續很小聲的幀數
 
     def _harmonic_rise(self) -> float:
         """目前確認的音，自己的泛音能量比前幾幀最低點高出幾 dB（判斷重撥用）"""
@@ -61,6 +69,46 @@ class NoteDetector:
         return rise
 
     def push(self, block: np.ndarray) -> Frame:
+        fr = self._push(block)
+        fr.t = self.n * T.HOP / T.SR
+        if fr.new is not None:
+            # 粗估：撥弦動作那一幀「最新 46 ms」的中間；再用原始波形精修到約 6 ms
+            back = self.gate.last_frames_back
+            rough = (self.n - back) * T.HOP / T.SR - T.HOP / (2 * T.SR)
+            fr.onset_time = self._refine_onset(rough) if "撥" in self.gate.last_reason else rough
+            self.last_onset = fr.onset_time
+            self.sounding, self.quiet = True, 0
+        elif self.sounding:
+            db = 20 * np.log10(max(fr.rms, 1e-9))
+            peak = self.note_db if self.note_db is not None else db
+            quiet = fr.rms < 2 * T.RMS_GATE or db < peak - 35
+            self.quiet = self.quiet + 1 if quiet else 0
+            if self.quiet >= 2:                 # 連續 2 幀很小聲 → 放開了
+                fr.released = True
+                self.sounding = False
+        return fr
+
+    def _refine_onset(self, rough: float) -> float:
+        """在粗估時間前後，找高頻能量突然暴增的那一刻（每 256 點約 6 ms 一格）"""
+        x = np.diff(self.raw, prepend=self.raw[0])          # 一階差分：強調撥弦的瞬間（高頻）
+        B = 256
+        e = np.log10(np.add.reduceat(x * x, np.arange(0, len(x), B)) + 1e-12)
+        t_end = self.n * T.HOP / T.SR
+        t_blk = t_end - (len(x) - np.arange(0, len(x), B) - B / 2) / T.SR   # 每格中間的時間
+        rise = np.full(len(e), -np.inf)
+        for i in range(2, len(e)):
+            rise[i] = e[i] - np.mean(e[max(0, i - 4):i])      # 比前面約 25 ms 的平均高多少
+        # 在粗估時間前 150 ms 到後 60 ms 之間找，而且要在上一個音的撥弦點 40 ms 之後
+        ok = (t_blk >= rough - 0.15) & (t_blk <= rough + 0.06) & (t_blk > self.last_onset + 0.04)
+        if not ok.any() or not np.isfinite(rise[ok]).any():
+            return rough
+        i = int(np.argmax(np.where(ok, rise, -np.inf)))
+        return float(t_blk[i] - B / (2 * T.SR)) if rise[i] > 0.3 else rough
+
+    def _push(self, block: np.ndarray) -> Frame:
+        self.n += 1
+        self.raw = np.roll(self.raw, -T.HOP)
+        self.raw[-T.HOP:] = block
         self.buf = np.roll(self.buf, -T.HOP)
         self.buf[-T.HOP:] = block
         f, state = self.tuner.process(self.buf)

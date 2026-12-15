@@ -60,6 +60,7 @@ class NoteGate:
         self.since_note = 999                       # 距離上一次確認新音幾幀
         self.ignored: list[int] = []                # 被忽略的離群音（給畫面顯示）
         self.last_reason = ""                       # 上一個新音是怎麼被確認的（除錯用）
+        self.last_frames_back = 0                   # 上一個新音的開頭在幾幀之前（算撥弦時間用）
 
     def quantize(self, mf: float) -> int:
         """連續的 MIDI 值 → 音（有遲滯：還在目前的音 ±(0.5+hysteresis) 以內就算目前的音）"""
@@ -85,7 +86,8 @@ class NoteGate:
             self.ignored.append(self.pend)
         self.pend, self.count = None, 0
 
-    def _accept(self, m: int, reason: str) -> int:
+    def _accept(self, m: int, reason: str, frames_back: int = 0) -> int:
+        self.last_frames_back = frames_back
         self.cur, self.pend, self.count = m, None, 0
         self.since_note = 0
         self.recent = (self.recent + [m])[-self.context:]
@@ -116,7 +118,7 @@ class NoteGate:
             # 同一個音又撥了一次（有撥弦動作、音量明顯上升、離上一個音夠久）→ 也算新音
             if (self.repluck and self.since_onset <= 1 and rise_db >= self.repluck_rise_db
                     and self.since_note >= self.repluck_frames):   # 撥弦動作和音量上升可以差一幀
-                return self._accept(m, "重複撥弦")
+                return self._accept(m, "重複撥弦", min(self.since_onset, 1))
             return None
         if m != self.pend:
             self._drop_pending()
@@ -127,7 +129,8 @@ class NoteGate:
         if self.is_outlier(m):
             need = max(need, self.outlier_frames)
         if self.count >= need and self.since_note >= self.refractory_frames:
-            return self._accept(m, "撥弦" if plucked else "音高穩定（搥弦／滑音）")
+            back = self.since_onset if plucked else self.count - 1
+            return self._accept(m, "撥弦" if plucked else "音高穩定（搥弦／滑音）", back)
         return None
 
     def reject(self):

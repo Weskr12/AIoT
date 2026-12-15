@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
 import threading
 import time
@@ -24,6 +25,7 @@ import numpy as np
 
 import tuner as T
 from detector import NoteDetector
+from rhythm import Quantizer
 from knockfilter import knock
 from position import HandTracker, candidates
 
@@ -53,13 +55,15 @@ def midi_name(m):
 
 
 def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, history=(),
-            start_hand=None, gate=None, knocks=0, anchor=None):
+            start_hand=None, gate=None, knocks=0, anchor=None, score=None):
     with LOCK:
         STATE.clear()
         STATE["state"] = state
         STATE["rms"] = round(float(rms), 5)
         STATE["start_hand"] = start_hand
         STATE["knocks"] = knocks
+        if score is not None:
+            STATE["score"] = score
         if anchor and anchor[0]:
             STATE["anchor"], STATE["anchor_left"] = anchor[0], int(anchor[1])
         if gate is not None and gate.ignored:
@@ -115,6 +119,9 @@ def _feed(blocks):
     history = []                 # 之前樂句的結果（只顯示在 TAB 上，不再參與推論）
     since_live = 0               # 距離上一次「真的琴弦聲」的幀數（被擋掉的聲音不算）
     reset_frames = int(RESET_SEC * T.SR / T.HOP)
+    qz = Quantizer()             # 節拍器開著時，把音對齊格子寫成譜
+    calib_done = False           # 前幾個音彈完後自動校正一次延遲
+    block_wall = time.monotonic()   # 上一個音訊區塊處理完的時間（換算網頁指令的時間點用）
     frame_no, anchor_last = 0, 0 # 食指鎖定：最後一次「在鎖定的把位彈音」或點擊的幀
     anchor_frames = int(ANCHOR_SEC * T.SR / T.HOP)
 
@@ -130,11 +137,54 @@ def _feed(blocks):
         tracker.reset()
         gate.new_phrase()
 
+    def score_info():
+        if not qz.running and not qz.notes:
+            return {"running": False, "abc": "", "bpm": qz.bpm, "sub": qz.sub}
+        now = det.n * T.HOP / T.SR
+        open_note = qz.notes and qz.notes[-1].end_q is None
+        abc = qz.abc(qz.slot(now) if (open_note and qz.running) else None)
+        offs = [abs(x.offset_ms) for x in qz.notes[-8:]]
+        return {"running": qz.running, "abc": abc, "bpm": qz.bpm, "sub": qz.sub, "beats": qz.beats,
+                "n": len(qz.notes), "off": round(sum(offs) / len(offs)) if offs else None}
+
+    def handle_metro(cmd):
+        """節拍器指令：開始（網頁送來的時間換算成音訊時間）、停止、校正、清除譜"""
+        nonlocal calib_done
+        act = cmd["metro"]
+        if act in ("start", "start_rel"):
+            bpm, sub, beats = float(cmd["bpm"]), int(cmd["sub"]), int(cmd.get("beats", 4))
+            now_audio = det.n * T.HOP / T.SR
+            if act == "start":
+                # 網頁送出指令的那一刻，對應到音訊時間：上一個區塊的時間＋（收到指令－上一個區塊處理完）
+                recv_audio = now_audio + (cmd["recv"] - block_wall)
+                t0 = recv_audio + cmd.get("lead_ms", 200) / 1000 + cmd.get("latency_ms", 0) / 1000 \
+                    + cmd.get("countin", 1) * beats * 60.0 / bpm
+            else:
+                t0 = now_audio + float(cmd["t0_rel"])          # 示範模式：知道確切時間
+            qz.start(t0, bpm, sub, beats)
+            calib_done = act == "start_rel"
+            return f"節拍器開始：{int(bpm)} BPM、最小 {sub} 分音符、{beats}/4 拍"
+        if act == "stop":
+            qz.stop()
+            return "節拍器停止（譜保留著）"
+        if act == "calibrate":
+            shift = qz.recalibrate()
+            return "還需要至少 3 個音才能校正" if shift is None else f"已校正：格子位置移動 {shift:+.0f} ms"
+        if act == "clear":
+            qz.notes = []
+            qz.version += 1
+            return "已清除譜"
+        return "?"
+
     def handle_clicks():
         """處理網頁的滑鼠指令：彈奏中→固定目前這個音；沒在彈→鎖定食指位置；也可以解除鎖定、清除紀錄"""
         nonlocal history, anchor_last
         while not CMDS.empty():
             cmd = CMDS.get_nowait()
+            if cmd.get("metro"):
+                cmd["reply"] = handle_metro(cmd)
+                cmd["event"].set()
+                continue
             if cmd.get("clear"):
                 tracker.set_anchor(None)
                 cmd["reply"] = "已解除食指鎖定"
@@ -173,7 +223,7 @@ def _feed(blocks):
 
     def idle_publish(rms):
         publish(rms, start_hand=None if tracker.notes else tracker.start_hand, gate=gate,
-                knocks=knocks, anchor=anchor_info(), history=history, tracker=tracker)
+                knocks=knocks, anchor=anchor_info(), history=history, tracker=tracker, score=score_info())
 
     for block in blocks:
         frame_no += 1
@@ -184,6 +234,9 @@ def _feed(blocks):
             if DEBUG:
                 print(f"{t_now:7.2f}s [解除] 食指鎖定（{int(ANCHOR_SEC)} 秒沒在那個把位彈）")
         fr = det.push(block)
+        block_wall = time.monotonic()
+        if fr.released:
+            qz.on_release(fr.t)
         frames_since_note += 1
         since_live += 1
         since_rej += 1
@@ -213,6 +266,16 @@ def _feed(blocks):
                 print(f"{t_now:7.2f}s [新音] {midi_name(fr.new)[0]:<4} {fr.f:7.1f} Hz  "
                       f"（{gate.last_reason}；通量 {det.onset.last_flux:.2f}、音量 {20 * np.log10(max(fr.rms, 1e-9)):.0f} dB）")
             tracker.add(fr.new, gap or frames_since_note > gap_frames)
+            pl = tracker.placements[-1] if tracker.placements else None
+            qz.on_note(fr.onset_time, fr.new, pl.string if pl else None, pl.fret if pl else None)
+            if qz.running and not calib_done and len(qz.notes) >= 6:
+                shift = qz.recalibrate(6)                # 前 6 個音彈完，自動校正一次延遲
+                calib_done = True
+                if DEBUG and shift is not None:
+                    print(f"{t_now:7.2f}s [校正] 格子位置移動 {shift:+.0f} ms")
+            if DEBUG and qz.running and qz.notes:
+                n = qz.notes[-1]
+                print(f"{'':9}[節奏] 第 {n.q // qz.per_bar + 1} 小節第 {n.q % qz.per_bar + 1} 格，偏差 {n.offset_ms:+.0f} ms")
             if tracker.anchor is not None and tracker.placements[-1].hand == tracker.anchor:
                 anchor_last = frame_no               # 在鎖定的把位彈了音 → 時效重新計算
             gap, frames_since_note = False, 0
@@ -225,7 +288,7 @@ def _feed(blocks):
         if last_f is None:
             last_f = fr.f
         publish(fr.rms, fr.state, last_f, last_c, cur, tracker, history, gate=gate, knocks=knocks,
-                anchor=anchor_info())
+                anchor=anchor_info(), score=score_info())
 
 
 def mic_blocks(device):
@@ -265,6 +328,43 @@ def realtime(signal: np.ndarray, loop: bool):
                 time.sleep(wait)
         if not loop:
             return
+
+
+def click_sound(sr=T.SR, accent=False):
+    """節拍器的拍點聲：很短的雜訊敲擊（不是純音，麥克風收到也不會被當成音）"""
+    n = int(0.03 * sr)
+    rng = np.random.default_rng(1 if accent else 2)
+    x = rng.standard_normal(n) * np.exp(-np.arange(n) / (0.004 * sr))
+    return (x * (0.25 if accent else 0.15)).astype(np.float32)
+
+
+def demo_rhythm_blocks():
+    """節奏示範：90 BPM、最小 8 分音符；1 小節預備拍（拍點聲也錄進去）＋小星星（每個音有 ±40 ms 的人為誤差）"""
+    bpm, sub, beats = 90, 8, 4
+    step, beat = 60 / bpm * 4 / sub, 60 / bpm
+    star = [(60, 2), (60, 2), (67, 2), (67, 2), (69, 2), (69, 2), (67, 4),
+            (65, 2), (65, 2), (64, 2), (64, 2), (62, 2), (62, 2), (60, 4)]
+    t0 = beats * beat
+    total = t0 + sum(d for _, d in star) * step + 3.0
+    loop = 0
+    while True:
+        rng = np.random.default_rng(loop)
+        sig = np.zeros(int(T.SR * total), np.float32)
+        for k in range(int((total - 3.0) / beat)):            # 拍點聲（預備拍＋整首）
+            c = click_sound(accent=k % beats == 0)
+            i = int(k * beat * T.SR)
+            sig[i:i + len(c)] += c
+        q = 0
+        for k, (m, d) in enumerate(star):
+            t = t0 + q * step + rng.uniform(-0.04, 0.04)
+            p = T.pluck(440 * 2 ** ((m - 69) / 12), d * step + 0.05, seed=m + k) * 0.3
+            i = int(t * T.SR)
+            sig[i:i + len(p)] = sig[i:i + len(p)] * 0.2 + p[:len(sig) - i]
+            q += d
+        CMDS.put({"metro": "start_rel", "bpm": bpm, "sub": sub, "beats": beats, "t0_rel": t0,
+                  "event": threading.Event(), "reply": None})
+        yield from realtime(sig, loop=False)
+        loop += 1
 
 
 def demo_signal():
@@ -325,6 +425,19 @@ svg{width:100%;height:auto;display:block}
 .hold .note,.hold .pos{opacity:.45}
 .idle .note,.idle .pos{opacity:.25}
 .status{font-size:14px;color:var(--mute)}
+.metro{margin-top:18px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 20px;
+  display:flex;flex-wrap:wrap;gap:14px 22px;align-items:center;font-size:15px}
+.metro label{display:flex;align-items:center;gap:6px;color:var(--mute)}
+.metro input[type=number]{width:64px;font:inherit;padding:3px 6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+.metro select{font:inherit;padding:3px 6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+.go{font:inherit;font-size:15px;font-weight:600;padding:6px 18px;border-radius:10px;border:none;background:var(--ok);color:#fff;cursor:pointer}
+.go.on{background:var(--hit)}
+.dots{display:flex;gap:8px}.dots span{width:18px;height:18px;border-radius:50%;background:var(--line);transition:background .05s}
+.dots span.lit{background:var(--ok)}.dots span.lit.acc{background:var(--hit)}
+#mstat{color:var(--mute);font-size:13px}
+.scorecard{margin-top:18px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px 16px}
+#score{color:var(--ink);min-height:60px}
+#score svg{max-width:100%}
 .tabcard{margin-top:18px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px 10px}
 .tabtitle{font-size:14px;color:var(--mute);margin:0 0 4px 10px}
 #fb{cursor:pointer}
@@ -346,15 +459,31 @@ svg{width:100%;height:auto;display:block}
       <span id="ign"></span><span id="knk"></span></div>
   </div>
 </section>
+<section class="metro">
+  <button id="mgo" class="go">▶ 開始節拍器</button>
+  <label>速度 <input id="bpm" type="number" min="40" max="220" value="80"> BPM</label>
+  <label>最小單位 <select id="sub"><option value="4">4 分音符</option><option value="8" selected>8 分音符</option><option value="16">16 分音符</option></select></label>
+  <label>拍號 <select id="beats"><option value="4" selected>4/4</option><option value="3">3/4</option><option value="2">2/4</option></select></label>
+  <label><input id="subtick" type="checkbox"> 細分拍也響</label>
+  <label>音量 <input id="mvol" type="range" min="0" max="100" value="60" style="width:80px"></label>
+  <div class="dots" id="dots"></div>
+  <span id="mstat">先按開始，聽 1 小節預備拍後再彈；建議戴耳機或把音量調小</span>
+  <label>延遲 <input id="lat" type="number" step="10" value="0" style="width:60px"> ms</label>
+  <button id="mcal" class="btn">校正</button>
+</section>
 <section class="board"><svg id="fb" viewBox="0 0 1200 250" role="img" aria-label="吉他指板"></svg>
 <div class="hint"><span>滑鼠：彈奏中點空心圓 → 固定目前的音，並把食指鎖定在那一格；沒在彈時點任一格 → 鎖定食指位置。
 在鎖定的把位彈音就一直有效，太久沒在那裡彈才自動解除。</span>
 <span><button id="unlock" style="display:none">解除鎖定</button> <span id="toast"></span></span></div></section>
+<section class="scorecard"><div class="tabtitle" style="display:flex;justify-content:space-between;align-items:center">
+<span>樂譜（跟著節拍器寫，吉他記譜：比實際音高高八度）<span id="scoreinfo"></span></span>
+<button id="clearScore" class="btn">清除譜</button></div><div id="score"></div></section>
 <section class="tabcard"><div class="tabtitle" style="display:flex;justify-content:space-between;align-items:center">
 <span>最近彈的音（TAB 譜，最多 48 個）<span id="tabcount"></span>：後面的音出現後，前面的位置可能被修正</span>
 <button id="clearTab" class="btn">清除紀錄</button></div>
 <svg id="tab" viewBox="0 0 1200 180" role="img" aria-label="TAB 譜"></svg></section>
 </main>
+<script src="/abcjs.js"></script>
 <script>
 const OPEN=[64,59,55,50,45,40];            // 1 弦（高音 E）到 6 弦（低音 E）
 const OPEN_NAME=["E","B","G","D","A","E"];
@@ -461,9 +590,75 @@ function drawTab(items){
 drawTab([]);
 
 // ---- 接收即時資料（切音符、把位推論都在 Python 端做） ----
+// ---- 節拍器：Web Audio 排程（每 25 ms 往後排 120 ms），拍點聲用很短的雜訊敲擊 ----
+let ac=null, mOn=false, nextT=0, tick=0, timer=null, mParams=null;
+function noiseBuf(){
+  const n=Math.floor(ac.sampleRate*0.03), b=ac.createBuffer(1,n,ac.sampleRate), d=b.getChannelData(0);
+  for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*Math.exp(-i/(ac.sampleRate*0.004));
+  return b;
+}
+let nb=null;
+function click(t,kind){             // kind: 0=小節第一拍 1=一般拍 2=細分拍
+  const src=ac.createBufferSource();src.buffer=nb;
+  const bp=ac.createBiquadFilter();bp.type="bandpass";bp.frequency.value=[3800,2600,2200][kind];bp.Q.value=1.5;
+  const g=ac.createGain();g.gain.value=($("mvol").value/100)*[1.0,0.6,0.25][kind]*2.5;
+  src.connect(bp).connect(g).connect(ac.destination);src.start(t);
+}
+function buildDots(n){const d=$("dots");d.innerHTML="";for(let i=0;i<n;i++)d.appendChild(document.createElement("span"))}
+function flash(beat,isCount){
+  const ds=$("dots").children;for(let i=0;i<ds.length;i++)ds[i].className="";
+  const el=ds[beat];if(el)el.className="lit"+(beat===0?" acc":"");
+  if(isCount!==undefined)$("mstat").textContent=isCount?`預備拍 ${beat+1}…`:"彈奏中，跟著拍子彈";
+}
+function scheduler(){
+  const {bpm,sub,beats}=mParams, ticksPerBeat=Math.max(1,sub/4), dt=60/bpm/ticksPerBeat;
+  while(nextT<ac.currentTime+0.12){
+    const inBeat=tick%ticksPerBeat, beat=Math.floor(tick/ticksPerBeat)%beats, isBeat=inBeat===0;
+    const counting=tick<ticksPerBeat*beats;
+    if(isBeat)click(nextT,beat===0?0:1);else if($("subtick").checked)click(nextT,2);
+    if(isBeat){const b=beat,c=counting,w=(nextT-ac.currentTime)*1000;setTimeout(()=>flash(b,c),Math.max(0,w))}
+    nextT+=dt;tick++;
+  }
+}
+async function startMetro(){
+  ac=ac||new (window.AudioContext||window.webkitAudioContext)();await ac.resume();nb=nb||noiseBuf();
+  mParams={bpm:+$("bpm").value||80,sub:+$("sub").value,beats:+$("beats").value};
+  buildDots(mParams.beats);
+  const lead=0.2;nextT=ac.currentTime+lead;tick=0;
+  await post({metro:"start",bpm:mParams.bpm,sub:mParams.sub,beats:mParams.beats,lead_ms:lead*1000,
+              latency_ms:+$("lat").value||0,countin:1});
+  timer=setInterval(scheduler,25);scheduler();mOn=true;
+  $("mgo").textContent="■ 停止";$("mgo").classList.add("on");
+}
+async function stopMetro(){
+  clearInterval(timer);mOn=false;$("mgo").textContent="▶ 開始節拍器";$("mgo").classList.remove("on");
+  $("mstat").textContent="已停止，譜保留著";await post({metro:"stop"});
+}
+$("mgo").addEventListener("click",()=>mOn?stopMetro():startMetro());
+$("mcal").addEventListener("click",()=>post({metro:"calibrate"}));
+$("clearScore").addEventListener("click",()=>post({metro:"clear"}));
+buildDots(4);
+
+// ---- 樂譜：abcjs 把 ABC 記譜畫成五線譜（只在內容變了才重畫）----
+let lastAbc=null;
+function drawScore(sc){
+  if(!sc)return;
+  const info=sc.n?`（${sc.n} 個音，${sc.bpm} BPM，最小 ${sc.sub} 分音符${sc.off!=null?`，和拍子平均差 ${sc.off} ms`:""}）`:"";
+  $("scoreinfo").textContent=info;
+  const abc=sc.abc||"";
+  if(abc===lastAbc)return;lastAbc=abc;
+  if(!abc){$("score").innerHTML='<span style="color:var(--mute);font-size:14px">按「開始節拍器」後跟著拍子彈，譜會出現在這裡</span>';return}
+  if(window.ABCJS)ABCJS.renderAbc("score",abc,{responsive:"resize",staffwidth:1100,paddingtop:0,paddingbottom:0,
+    foregroundColor:getComputedStyle(document.body).color});
+  else $("score").textContent=abc;
+}
+drawScore({abc:""});
+
 let ignCount=0, knkCount=0;
 function update(d){
   const app=$("app");
+  drawScore(d.score);
+  if(d.score&&d.score.running&&!mOn&&!ac){$("mstat").textContent=`節拍器（示範）：${d.score.bpm} BPM、最小 ${d.score.sub} 分音符`}
   $("unlock").style.display=d.anchor?"inline-block":"none";
   const lock=d.anchor?`食指鎖定第 ${d.anchor} 格（${d.anchor_left} 秒內沒在這裡彈就解除）`:"";
   if(d.knocks&&d.knocks!==knkCount){
@@ -520,7 +715,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", 0))
             data = json.loads(self.rfile.read(n) or b"{}")
-            if data.get("clear"):
+            recv = time.monotonic()
+            if data.get("metro"):
+                cmd = dict(data, event=threading.Event(), reply=None, recv=recv)
+            elif data.get("clear"):
                 cmd = {"clear": True, "event": threading.Event(), "reply": None}
             elif data.get("clear_history"):
                 cmd = {"clear_history": True, "event": threading.Event(), "reply": None}
@@ -563,6 +761,20 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(0.03)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
+        elif self.path == "/abcjs.js":                  # 內建的 abcjs（五線譜），不用網路
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "abcjs-basic-min.js")
+            try:
+                with open(path, "rb") as fh:
+                    body = fh.read()
+            except OSError:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "max-age=86400")
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
@@ -575,6 +787,7 @@ def main():
     ap = argparse.ArgumentParser(description="吉他指板即時顯示")
     ap.add_argument("--device", type=int, default=None, help="麥克風裝置編號")
     ap.add_argument("--demo", action="store_true", help="播放內建示範旋律，不用麥克風")
+    ap.add_argument("--demo-rhythm", action="store_true", help="節奏示範：跟著 90 BPM 節拍器彈小星星，畫成五線譜")
     ap.add_argument("--wav", help="播放 WAV 檔")
     ap.add_argument("--host", default="127.0.0.1", help="UNO Q 上用 0.0.0.0 讓手機連線")
     ap.add_argument("--port", type=int, default=8000)
@@ -598,7 +811,9 @@ def main():
     ANCHOR_SEC = a.anchor_sec
     LEVEL_DROP_DB = a.level_db
 
-    if a.demo:
+    if a.demo_rhythm:
+        source = demo_rhythm_blocks()
+    elif a.demo:
         source = realtime(demo_signal(), loop=True)
     elif a.wav:
         source = realtime(T.read_wav(a.wav), loop=True)
