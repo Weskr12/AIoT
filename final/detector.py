@@ -41,7 +41,8 @@ class Frame:
 class NoteDetector:
     def __init__(self, knock_filter: bool = True, level_drop_db: float = 20.0, **gate_kwargs):
         self.level_drop_db = level_drop_db      # 0 = 關閉音量比較
-        self.note_db = None                     # 最近彈的音的音量（dB），停頓時每秒降 3 dB
+        self.note_db = None                     # 最近彈的音「自己的泛音」能量（dB），停頓時每秒降 1 dB
+        self.note_peak = None                   # 最近彈的音剛撥下去時的整體音量（dB，判斷放開用）
         self.tuner = T.Tuner()
         self.kf = KnockFilter(T.SR, knock_filter)
         self.onset = OnsetDetector(T.SR)
@@ -80,7 +81,7 @@ class NoteDetector:
             self.sounding, self.quiet = True, 0
         elif self.sounding:
             db = 20 * np.log10(max(fr.rms, 1e-9))
-            peak = self.note_db if self.note_db is not None else db
+            peak = self.note_peak if self.note_peak is not None else db
             quiet = fr.rms < 2 * T.RMS_GATE or db < peak - 35
             self.quiet = self.quiet + 1 if quiet else 0
             if self.quiet >= 2:                 # 連續 2 幀很小聲 → 放開了
@@ -123,20 +124,27 @@ class NoteDetector:
         live, why = state == "live", ""
         db = 20 * np.log10(max(rms, 1e-9))
         if self.note_db is not None:
-            self.note_db -= 3.0 * T.HOP / T.SR               # 停頓越久，門檻越寬鬆
+            self.note_db -= 1.0 * T.HOP / T.SR               # 停頓越久，門檻越寬鬆（每秒 1 dB）
+        # 音量比較看的是「這個音高自己的泛音」有多大聲，不是整體音量
+        # （否則下一個音撥下去的瞬間，背景聲音的音高會搭便車混過去）
+        f_cand = self.tuner.raw_f if self.tuner.raw_f is not None else f
+        hdb = self.onset.harmonic_db(f_cand)
         if live and m != self.gate.cur and self.level_drop_db > 0 and self.note_db is not None \
-                and db < self.note_db - self.level_drop_db:
+                and hdb < self.note_db - self.level_drop_db:
             self.gate.reject()                                # 比最近彈的音小太多 → 背景聲音
-            live, why = False, f"音量 {db:.0f} dB，比最近彈的音小 {self.note_db - db:.0f} dB"
+            live, why = False, f"這個音的泛音比最近彈的音小 {self.note_db - hdb:.0f} dB（背景聲音）"
         if live:
-            ok, reason = self.kf.is_string(self.buf, f, m, rms, self.gate.cur)
+            # 數泛音要用這一幀 YIN 實際抓到的頻率（調音器平滑過的值在換音時會偏掉，泛音位置就對不上）
+            f_raw = self.tuner.raw_f if self.tuner.raw_f is not None else f
+            ok, reason = self.kf.is_string(self.buf, f_raw, m, rms, self.gate.cur)
             if not ok:
                 self.gate.reject()
                 live, why = False, reason
         new = self.gate.step(mf, live, onset, self._harmonic_rise())
         if live and (new is not None or (m == self.gate.cur and self.gate.since_note <= 2)):
-            # 記錄新音剛撥下去那幾幀的最大音量
-            self.note_db = db if new is not None or self.note_db is None else max(self.note_db, db)
+            # 記錄新音剛撥下去那幾幀，它自己的泛音最大有多大聲
+            self.note_db = hdb if new is not None or self.note_db is None else max(self.note_db, hdb)
+            self.note_peak = db if new is not None or self.note_peak is None else max(self.note_peak, db)
         return Frame(f, state, mf, m, live, new, why, onset, rms)
 
 

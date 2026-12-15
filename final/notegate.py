@@ -133,6 +133,20 @@ class NoteGate:
             return self._accept(m, "撥弦" if plucked else "音高穩定（搥弦／滑音）", back)
         return None
 
+    def wait_reason(self) -> str:
+        """候選新音還沒被接受的原因（診斷用）"""
+        if self.pend is None:
+            return ""
+        plucked = self.since_onset <= self.count
+        need = self.confirm_frames if plucked else self.stable_frames
+        outlier = self.is_outlier(self.pend)
+        if outlier:
+            need = max(need, self.outlier_frames)
+        if self.since_note < self.refractory_frames:
+            return "和上一個音太近（間隔不到 93 ms）"
+        why = "離群高音，要撐久一點" if outlier else ("有撥弦動作" if plucked else "沒偵測到撥弦動作，要穩定久一點")
+        return f"等待確認：{why}（{self.count}/{need} 幀）"
+
     def reject(self):
         """這一幀被判定為雜音（例如敲到琴體）→ 候選音作廢，要重新累積"""
         self.pend, self.count = None, 0

@@ -55,7 +55,7 @@ def midi_name(m):
 
 
 def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, history=(),
-            start_hand=None, gate=None, knocks=0, anchor=None, score=None):
+            start_hand=None, gate=None, knocks=0, anchor=None, score=None, diag=None):
     with LOCK:
         STATE.clear()
         STATE["state"] = state
@@ -64,6 +64,8 @@ def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, histor
         STATE["knocks"] = knocks
         if score is not None:
             STATE["score"] = score
+        if diag is not None:
+            STATE["diag"] = diag
         if anchor and anchor[0]:
             STATE["anchor"], STATE["anchor_left"] = anchor[0], int(anchor[1])
         if gate is not None and gate.ignored:
@@ -222,9 +224,30 @@ def _feed(blocks):
                 cmd["reply"] = f"下一段從這裡開始{lock}"
             cmd["event"].set()
 
+    def make_diag(fr):
+        """診斷：麥克風這一刻聽到什麼、為什麼還沒換成這個音"""
+        tu = det.tuner
+        d = {"snr": int(min(60, max(0, round(tu.snr_db())))), "ap": round(tu.raw_ap, 2), "raw": None, "cur": None, "why": ""}
+        if tu.raw_f is not None:
+            d["raw"] = midi_name(int(round(69 + 12 * np.log2(tu.raw_f / 440.0))))[0]
+        if gate.cur is not None:
+            d["cur"] = midi_name(gate.cur)[0]
+        if tu.why:
+            d["why"] = tu.why
+        elif fr.rejected:
+            d["why"] = fr.rejected
+        elif fr.m is not None and fr.m != gate.cur and fr.live:
+            d["why"] = gate.wait_reason()
+        elif fr.m is not None and fr.m == gate.cur and tu.raw_f is not None and d["raw"] != d["cur"]:
+            d["why"] = "和目前的音差不到 75 cents（遲滯），還算同一個音"
+        elif fr.state == "hold":
+            d["why"] = "保留顯示上一個音"
+        return d
+
     def idle_publish(rms):
         publish(rms, start_hand=None if tracker.notes else tracker.start_hand, gate=gate,
-                knocks=knocks, anchor=anchor_info(), history=history, tracker=tracker, score=score_info())
+                knocks=knocks, anchor=anchor_info(), history=history, tracker=tracker, score=score_info(),
+                diag=diag)
 
     for block in blocks:
         frame_no += 1
@@ -236,6 +259,7 @@ def _feed(blocks):
                 print(f"{t_now:7.2f}s [解除] 食指鎖定（{int(ANCHOR_SEC)} 秒沒在那個把位彈）")
         fr = det.push(block)
         block_wall = time.monotonic()
+        diag = make_diag(fr)
         if fr.released:
             qz.on_release(fr.t)
         frames_since_note += 1
@@ -289,7 +313,7 @@ def _feed(blocks):
         if last_f is None:
             last_f = fr.f
         publish(fr.rms, fr.state, last_f, last_c, cur, tracker, history, gate=gate, knocks=knocks,
-                anchor=anchor_info(), score=score_info())
+                anchor=anchor_info(), score=score_info(), diag=diag)
 
 
 def mic_blocks(device):
@@ -462,6 +486,7 @@ svg{width:100%;height:auto;display:block}
     <div class="row status"><span id="hz">— Hz</span><span id="cents"></span>
       <span>音量 <span class="vol"><div id="vol"></div></span></span><span id="conn">連線中…</span>
       <span id="ign"></span><span id="knk"></span></div>
+    <div class="row status" id="diag" style="font-size:13px"></div>
   </div>
 </section>
 <section class="metro">
@@ -756,9 +781,16 @@ function drawScore(sc){
 drawScore({abc:""});
 
 let ignCount=0, knkCount=0;
+function showDiag(g){
+  if(!g)return;
+  const heard=g.raw?`麥克風聽到 <b>${g.raw}</b>（比雜訊高 ${g.snr} dB、非週期性 ${g.ap}）`:`麥克風聽到：沒有明確音高（比雜訊高 ${g.snr} dB）`;
+  const cur=g.cur?`目前採用 <b>${g.cur}</b>`:"目前沒有音";
+  $("diag").innerHTML=`診斷：${heard}｜${cur}`+(g.why?`｜<span style="color:var(--hit)">${g.why}</span>`:"");
+}
 function update(d){
   const app=$("app");
   if(playing)return;                   // 回放中：畫面交給回放
+  showDiag(d.diag);
   drawScore(d.score);
   if(d.score&&d.score.running&&!mOn&&!ac){$("mstat").textContent=`節拍器（示範）：${d.score.bpm} BPM、最小 ${d.score.sub} 分音符`}
   $("unlock").style.display=d.anchor?"inline-block":"none";

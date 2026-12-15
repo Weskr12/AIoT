@@ -35,16 +35,37 @@ YIN_THRESHOLD = 0.25   # YIN 門檻（越大越寬鬆，原本 0.15）
 UNVOICED_MAX = 0.5     # 谷底高於這個值就當作不是音高（原本 0.35）
 RMS_GATE = 0.001       # 音量門檻（原本 0.01；筆電麥克風收音小，要放寬）
 HOLD_SEC = 2.0         # 偵測不到之後，畫面保留上一個結果的秒數
-OCTAVE_RATIO = 0.5     # 兩倍週期的谷底深度 < 這個比例 × 目前谷底 → 改判低八度
+OCTAVE_RATIO = 0.3     # 兩倍週期的谷底深度 < 這個比例 × 目前谷底 → 改判低八度（原本 0.5：旁邊有空弦共振時會誤判成低八度）
 OCTAVE_MIN_AP = 0.02   # 目前谷底已經很深（很乾淨）就不檢查，避免把真的高音改低
-QUIET_RMS = 0.01       # 音量小於這個值時算「小聲」…
-QUIET_AP = 0.03        # …小聲時只接受非週期性很低（很乾淨）的結果，避免尾音被雜訊拉歪
+QUIET_SNR_DB = 2.0     # 聲音比環境雜訊底高不到這麼多 dB 時算「接近雜訊」…（比較 8/4/2 dB 後選 2 dB）
+QUIET_AP = 0.03        # …接近雜訊時只接受非週期性很低（很乾淨）的結果，避免尾音被雜訊拉歪
+                       # （原本是「音量小於 0.01 就要很乾淨」，筆電麥克風小聲時幾乎每個音都被擋掉）
+FLOOR_PCT = 3          # 環境雜訊底＝最近幾秒音量的第幾百分位…
+FLOOR_CAP = 0.003      # …但不超過 −50 dB（一直在彈、沒有空檔時，最小聲的部分其實是音樂，不是雜訊）
+BAND_LO, BAND_HI = 50.0, 2500.0   # YIN 之前只保留這段頻率（吉他基頻最高約 1.3 kHz），雜訊少很多
 
 
 # ---------- YIN 音高偵測 ----------
+def bandlimit(x: np.ndarray, sr: int = SR) -> np.ndarray:
+    """頻域帶通：只留 BAND_LO ~ BAND_HI，邊緣用餘弦漸變（避免振鈴）。
+    環境雜訊平均分布在 0–22 kHz，吉他基頻在 82–1319 Hz，濾掉之後訊雜比大約提高 10 dB"""
+    n = len(x)
+    X = np.fft.rfft(x)
+    f = np.fft.rfftfreq(n, 1 / sr)
+    g = np.ones_like(f)
+    lo_w, hi_w = 20.0, 500.0
+    g[f < BAND_LO - lo_w] = 0
+    m = (f >= BAND_LO - lo_w) & (f < BAND_LO)
+    g[m] = 0.5 - 0.5 * np.cos(np.pi * (f[m] - (BAND_LO - lo_w)) / lo_w)
+    m = (f > BAND_HI) & (f <= BAND_HI + hi_w)
+    g[m] = 0.5 + 0.5 * np.cos(np.pi * (f[m] - BAND_HI) / hi_w)
+    g[f > BAND_HI + hi_w] = 0
+    return np.fft.irfft(X * g, n)
+
+
 def yin_pitch(frame: np.ndarray, sr: int = SR):
     """回傳 (頻率 Hz, 非週期性 0~1)；偵測不到回傳 (None, 1.0)"""
-    x = frame.astype(np.float64)
+    x = bandlimit(frame.astype(np.float64), sr)
     x -= x.mean()
     n = len(x)
     tau_min = int(sr / FMAX)
@@ -174,15 +195,30 @@ class Tuner:
         self.missed = 0                  # 連續偵測不到的幀數
         self.hold_frames = int(HOLD_SEC * SR / HOP)
         self.rms = 0.0
+        self.raw_f = None                # 診斷用：這幀 YIN 原始抓到的頻率（沒經過任何門檻）
+        self.raw_ap = 1.0                # 診斷用：這幀的非週期性（越小越乾淨）
+        self.why = ""                    # 診斷用：這幀沒被採用的理由
+        self.rms_hist = deque(maxlen=int(8 * SR / HOP))   # 最近 8 秒的音量（估計環境雜訊底）
+        self.floor = None                # 環境雜訊底（最近 8 秒音量的第 3 百分位）
 
     def process(self, frame: np.ndarray):
         """回傳 (頻率, 狀態)；狀態 'live'＝這幀有抓到，'hold'＝暫時保留上一個結果，None＝沒聲音"""
         self.rms = float(np.sqrt(np.mean(frame ** 2)))
         f = None
-        if self.rms >= RMS_GATE:
+        self.raw_f, self.raw_ap, self.why = None, 1.0, ""
+        self.rms_hist.append(max(self.rms, 1e-7))
+        if len(self.rms_hist) >= 10:
+            self.floor = min(float(np.percentile(self.rms_hist, getattr(self, "_pct", FLOOR_PCT))), FLOOR_CAP)
+        if self.rms < RMS_GATE:
+            self.why = "音量低於門檻"
+        else:
             f, ap = yin_pitch(frame)
-            if f is not None and self.rms < QUIET_RMS and ap > QUIET_AP:
-                f = None                 # 小聲又不夠乾淨 → 不更新，改用保留值
+            self.raw_f, self.raw_ap = f, ap
+            if f is None:
+                self.why = f"沒有明確音高（非週期性 {ap:.2f}）"
+            elif ap > QUIET_AP and self.snr_db() < QUIET_SNR_DB:
+                f = None                 # 接近環境雜訊又不夠乾淨 → 不更新，改用保留值
+                self.why = f"接近雜訊又不夠乾淨（只比雜訊高 {self.snr_db():.0f} dB、非週期性 {ap:.2f}）"
         if f is not None:
             # 新音跟目前結果差超過 60 cents → 換了一個音，清掉舊的歷史
             # （原本是 100 cents，結果剛好差半音的換音會被中位數卡住、漏掉）
@@ -198,6 +234,11 @@ class Tuner:
         self.history.clear()
         self.last = None
         return None, None
+
+    def snr_db(self) -> float:
+        """這幀比環境雜訊底高幾 dB（還沒估出雜訊底時，用音量門檻代替）"""
+        floor = self.floor if self.floor is not None else RMS_GATE
+        return 20 * np.log10(max(self.rms, 1e-9) / max(floor, 1e-7))
 
 
 def level_bar(rms: float) -> str:
