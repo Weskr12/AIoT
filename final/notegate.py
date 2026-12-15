@@ -76,6 +76,10 @@ class NoteGate:
             return m
         return None
 
+    def reject(self):
+        """這一幀被判定為雜音（例如敲到琴體）→ 候選音作廢，要重新累積"""
+        self.pend, self.count = None, 0
+
     def new_phrase(self):
         """新的一段樂句：比較基準重新開始"""
         self.recent = []
