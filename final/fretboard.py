@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import threading
 import time
 import webbrowser
@@ -28,6 +29,7 @@ from position import HandTracker, candidates
 LOCK = threading.Lock()
 STATE: dict = {"state": None, "rms": 0.0}
 SEQ = [0]
+CMDS: "queue.Queue[dict]" = queue.Queue()   # 網頁送來的滑鼠指令，交給聽音執行緒處理（避免兩個執行緒同時改 tracker）
 
 
 NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
@@ -42,11 +44,13 @@ def midi_name(m):
     return f"{NAMES[m % 12]}{m // 12 - 1}", SOLFEGE[m % 12]
 
 
-def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, history=()):
+def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, history=(),
+            start_hand=None):
     with LOCK:
         STATE.clear()
         STATE["state"] = state
         STATE["rms"] = round(float(rms), 5)
+        STATE["start_hand"] = start_hand
         if state and note is not None:
             name, sol = midi_name(note)
             pl = tracker.placements
@@ -75,7 +79,29 @@ def feed(blocks):
     history = []                 # 之前樂句的結果（只顯示在 TAB 上，不再參與推論）
     since_live = 0               # 距離上一次真的聽到音（live）的幀數；保留顯示期間也算在內
     reset_frames = int(RESET_SEC * T.SR / T.HOP)
+
+    def handle_clicks():
+        """處理網頁的滑鼠指令：彈奏中→固定目前這個音；沒在彈→設定起始把位"""
+        nonlocal history
+        while not CMDS.empty():
+            cmd = CMDS.get_nowait()
+            st, fr = cmd["s"], cmd["f"]
+            if cur is not None and tracker.notes:
+                name = midi_name(tracker.notes[-1])[0]
+                if tracker.pin_last(st, fr):
+                    hand = "（空弦，手的位置不限）" if fr == 0 else f"，食指移到第 {fr} 格"
+                    cmd["reply"] = f"已把 {name} 固定在 {st} 弦{'空弦' if fr == 0 else f'第 {fr} 格'}{hand}"
+                else:
+                    cmd["reply"] = f"{name} 沒辦法在 {st} 弦第 {fr} 格彈（請點空心圓）"
+            else:
+                if tracker.notes:
+                    history = (history + tracker.placements)[-TAB_LEN:]
+                tracker.set_start(fr if fr > 0 else 1)
+                cmd["reply"] = f"起始把位設在食指第 {tracker.start_hand} 格，下一段從這裡開始判斷"
+            cmd["event"].set()
+
     for block in blocks:
+        handle_clicks()
         buf = np.roll(buf, -T.HOP)
         buf[-T.HOP:] = block
         f, state = tuner.process(buf)
@@ -86,7 +112,7 @@ def feed(blocks):
             if since_live > reset_frames and tracker.notes:   # 停太久 → 新的一段樂句
                 history = (history + tracker.placements)[-TAB_LEN:]
                 tracker.reset()
-            publish(tuner.rms)
+            publish(tuner.rms, start_hand=None if tracker.notes else tracker.start_hand)
             continue
         m = int(round(69 + 12 * np.log2(f / 440.0)))
         if state == "live" and m != cur:
@@ -96,7 +122,7 @@ def feed(blocks):
                 tracker.add(m, gap or frames_since_note > gap_frames)
                 cur, pend, count, gap, frames_since_note = m, None, 0, False, 0
         if cur is None:                          # 還沒確認任何音
-            publish(tuner.rms)
+            publish(tuner.rms, start_hand=None if tracker.notes else tracker.start_hand)
             continue
         if m == cur:                             # 只有跟目前的音一致時才更新頻率與偏差
             last_f, last_c = f, (69 + 12 * np.log2(f / 440.0) - cur) * 100
@@ -175,6 +201,9 @@ svg{width:100%;height:auto;display:block}
 .status{font-size:14px;color:var(--mute)}
 .tabcard{margin-top:18px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px 10px}
 .tabtitle{font-size:14px;color:var(--mute);margin:0 0 4px 10px}
+#fb{cursor:pointer}
+.hint{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--mute);margin:6px 10px 0}
+#toast{color:var(--ok);font-weight:600;transition:opacity .3s}
 </style></head>
 <body><main id="app" class="idle">
 <section class="top">
@@ -187,7 +216,9 @@ svg{width:100%;height:auto;display:block}
       <span>音量 <span class="vol"><div id="vol"></div></span></span><span id="conn">連線中…</span></div>
   </div>
 </section>
-<section class="board"><svg id="fb" viewBox="0 0 1200 250" role="img" aria-label="吉他指板"></svg></section>
+<section class="board"><svg id="fb" viewBox="0 0 1200 250" role="img" aria-label="吉他指板"></svg>
+<div class="hint"><span>滑鼠：彈奏中點空心圓 → 把目前的音固定在那裡（那一格視為食指）；沒在彈時點任一格 → 設定起始把位</span>
+<span id="toast"></span></div></section>
 <section class="tabcard"><div class="tabtitle">最近彈的音（TAB 譜）：後面的音出現後，前面的位置可能被修正</div>
 <svg id="tab" viewBox="0 0 1200 200" role="img" aria-label="TAB 譜"></svg></section>
 </main>
@@ -221,15 +252,40 @@ const dots=el("g",{});
 const $=id=>document.getElementById(id);
 const label=p=>`${p[0]} 弦 ${p[1]===0?"空弦":"第 "+p[1]+" 格"}`;
 
-function drawHand(p,dim){
+function drawHand(p,dim,text){
   handG.innerHTML="";
   if(!p)return;
   const x0=p<=1?NUT:fx(p-1), x1=fx(Math.min(FRETS,p+3));
   el("rect",{x:x0+2,y:TOP-12,width:x1-x0-4,height:GAP*5+24,rx:8,fill:C("--ok"),opacity:dim?0.10:0.2,
     stroke:C("--ok"),"stroke-width":2,"stroke-dasharray":"6 4"},handG);
   const t=el("text",{x:(x0+x1)/2,y:TOP-18,fill:C("--ok"),"font-size":13,"font-weight":600,"text-anchor":"middle"},handG);
-  t.textContent=`左手：食指第 ${p} 格`;
+  t.textContent=text||`左手：食指第 ${p} 格`;
 }
+
+// ---- 滑鼠：點指板 → 送到 Python ----
+const hoverG=el("g",{"pointer-events":"none"});
+function cellAt(e){
+  const pt=svg.createSVGPoint();pt.x=e.clientX;pt.y=e.clientY;
+  const q=pt.matrixTransform(svg.getScreenCTM().inverse());
+  if(q.y<TOP-20||q.y>TOP+GAP*5+20||q.x<NUT-50||q.x>fx(FRETS))return null;
+  const s=Math.max(1,Math.min(6,Math.round((q.y-TOP)/GAP)+1));
+  let f=0;
+  if(q.x>=NUT){for(let n=1;n<=FRETS;n++){if(q.x<fx(n)){f=n;break}}}
+  return {s,f};
+}
+svg.addEventListener("mousemove",e=>{
+  hoverG.innerHTML="";const c=cellAt(e);if(!c)return;
+  el("circle",{cx:cx(c.f),cy:sy(c.s),r:13,fill:"none",stroke:C("--ok"),"stroke-width":2,"stroke-dasharray":"3 3"},hoverG);
+});
+svg.addEventListener("mouseleave",()=>hoverG.innerHTML="");
+let toastTimer=null;
+function toast(msg){const t=$("toast");t.textContent=msg;t.style.opacity=1;clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>t.style.opacity=0,4000)}
+svg.addEventListener("click",async e=>{
+  const c=cellAt(e);if(!c)return;
+  try{const r=await fetch("/pin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(c)});
+    toast((await r.json()).msg)}catch(err){toast("送出失敗："+err)}
+});
 function drawDots(cands,pos,dim){
   dots.innerHTML="";
   cands.forEach(c=>{
@@ -267,7 +323,9 @@ function update(d){
   $("vol").style.width=Math.max(0,Math.min(100,(20*Math.log10(Math.max(d.rms,1e-6))+60)/60*100))+"%";
   if(!d.state){app.className="idle";$("note").textContent="—";$("sol").innerHTML="&nbsp;";
     $("pos").textContent="等待彈奏";$("alt").textContent="";$("hz").textContent="— Hz";$("cents").textContent="";
-    $("needle").style.opacity=0;dots.innerHTML="";handG.innerHTML="";return}
+    $("needle").style.opacity=0;dots.innerHTML="";
+    if(d.start_hand)drawHand(d.start_hand,true,`起始把位：食指第 ${d.start_hand} 格`);else handG.innerHTML="";
+    return}
   const dim=d.state==="hold";
   app.className=dim?"hold":"";
   $("note").textContent=d.name;$("sol").textContent=d.sol;
@@ -296,6 +354,26 @@ connect();
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):          # 不在終端機印每一個請求
         pass
+
+    def do_POST(self):
+        if self.path != "/pin":
+            self.send_error(404)
+            return
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            data = json.loads(self.rfile.read(n) or b"{}")
+            cmd = {"s": int(data["s"]), "f": int(data["f"]), "event": threading.Event(), "reply": None}
+        except (ValueError, KeyError):
+            self.send_error(400)
+            return
+        CMDS.put(cmd)
+        cmd["event"].wait(1.0)              # 等聽音執行緒處理（每 46 ms 檢查一次）
+        body = json.dumps({"msg": cmd["reply"] or "沒有回應，請再點一次"}, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         if self.path == "/":

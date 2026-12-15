@@ -86,28 +86,40 @@ def transition(a, b, gap: bool = False) -> float:
 
 
 def decode(midis: list[int], gaps: list[bool] | None = None,
-           prior: list[int | None] | None = None) -> list[Placement]:
+           prior: list[int | None] | None = None,
+           fixed: list[tuple | None] | None = None,
+           start_hand: int | None = None) -> list[Placement]:
     """Viterbi：找整段成本最低的「把位＋弦＋格」序列
-    gaps[i]  = True 表示第 i 個音之前有停頓
-    prior[i] = 上一次判斷這個音時的食指位置（即時模式的慣性用；None 表示新音）"""
+    gaps[i]    = True 表示第 i 個音之前有停頓
+    prior[i]   = 上一次判斷這個音時的食指位置（即時模式的慣性用；None 表示新音）
+    fixed[i]   = 使用者用滑鼠指定的 (弦, 格, 食指位置)；這個音只能在那裡（None 表示不限制）
+                 點的那一格視為食指位置（空弦則不限制手的位置）
+    start_hand = 使用者指定的起始把位（食指在第幾格）；第一個音從這裡「移過去」要付換把位成本"""
     if not midis:
         return []
     gaps = gaps or [False] * len(midis)
     prior = prior or [None] * len(midis)
+    fixed = fixed or [None] * len(midis)
 
     def states(i):
         out = []
         for s, f in candidates(midis[i]):
+            if fixed[i] is not None and (s, f) != tuple(fixed[i][:2]):
+                continue                                  # 使用者指定了位置 → 只留那個
             for p in POSITIONS:
+                if fixed[i] is not None and fixed[i][2] is not None and p != fixed[i][2]:
+                    continue                              # 點的那一格＝食指
                 e = finger_cost(f, p)
                 if e == INF:
                     continue
-                if prior[i] is not None and p != prior[i]:
+                if prior[i] is not None and p != prior[i] and fixed[i] is None:
                     e += INERTIA
                 out.append(((p, s, f), e))
         return out
 
     layer = states(0)
+    if start_hand is not None:                            # 從指定的起始把位移過去
+        layer = [(st, e + transition((start_hand, 0, 0), st)) for st, e in layer]
     cost = [{st: e for st, e in layer}]
     back = [{}]
     for i in range(1, len(midis)):
@@ -135,18 +147,42 @@ class HandTracker:
         self.window = window
         self.notes: list[int] = []
         self.gaps: list[bool] = []
+        self.fixed: list[tuple | None] = []
         self.placements: list[Placement] = []
+        self.start_hand: int | None = None
+
+    def _decode(self, prior):
+        self.placements = decode(self.notes, self.gaps, prior, self.fixed, self.start_hand)
+        return self.placements
 
     def add(self, midi: int, gap: bool = False) -> list[Placement]:
         prior = [pl.hand for pl in self.placements] + [None]
-        self.notes = (self.notes + [midi])[-self.window:]
-        self.gaps = (self.gaps + [gap])[-self.window:]
-        prior = prior[-len(self.notes):]
-        self.placements = decode(self.notes, self.gaps, prior)
-        return self.placements
+        self.notes.append(midi)
+        self.gaps.append(gap)
+        self.fixed.append(None)
+        if len(self.notes) > self.window:                 # 視窗滑動：被移出的音的把位變成新的起點
+            self.start_hand = self.placements[0].hand
+            self.notes, self.gaps, self.fixed = (x[-self.window:] for x in
+                                                 (self.notes, self.gaps, self.fixed))
+            prior = prior[-self.window:]
+        return self._decode(prior)
+
+    def pin_last(self, string: int, fret: int) -> bool:
+        """滑鼠指定「目前這個音」在 (弦, 格)；不是這個音能彈的位置就回傳 False"""
+        if not self.notes or (string, fret) not in candidates(self.notes[-1]):
+            return False
+        self.fixed[-1] = (string, fret, max(1, min(fret, POSITIONS[-1])) if fret > 0 else None)
+        self._decode([pl.hand for pl in self.placements])
+        return True
+
+    def set_start(self, hand: int):
+        """滑鼠指定下一段樂句的起始把位（食指在第幾格）"""
+        self.reset()
+        self.start_hand = max(1, min(hand, POSITIONS[-1]))
 
     def reset(self):
-        self.notes, self.gaps, self.placements = [], [], []
+        self.notes, self.gaps, self.fixed, self.placements = [], [], [], []
+        self.start_hand = None
 
 
 # ---------- 測試 ----------
@@ -228,7 +264,37 @@ def selftest():
         early = sum(a != b for a, b in zip(shown, expect))
         print(f"  {'✓' if ok else '✗'} {title}（{early}）"
               + ("" if ok else f"\n     最後結果 {final}"))
-    print(f"\n{'全部通過' if all_ok else '有測試沒過'}（{len(CASES)} 組）")
+    # 滑鼠功能
+    print("\n滑鼠指定：")
+    seq, expect = "D4 E4 F#4 G4 A4 B4 C5 D5", CASES[6][2]
+    tr = HandTracker()
+    tr.set_start(7)
+    shown = [tuple((pl := tr.add(m))[-1].__dict__[k] for k in ("string", "fret"))
+             for m in parse(seq)[0]]
+    ok = shown == expect
+    all_ok &= ok
+    print(f"  {'✓' if ok else '✗'} 先點第 7 格設定起始把位，再彈 G 大調音階 → 每一步都在 7 格把位"
+          + ("" if ok else f"：{shown}"))
+
+    seq, expect = CASES[2][1], CASES[2][2]
+    tr = HandTracker()
+    midis, gaps = parse(seq)
+    tr.add(midis[0])
+    before = (tr.placements[-1].string, tr.placements[-1].fret)
+    tr.pin_last(6, 5)
+    shown = [(6, 5)] + [(lambda pl: (pl[-1].string, pl[-1].fret))(tr.add(m)) for m in midis[1:]]
+    ok = shown == expect
+    all_ok &= ok
+    print(f"  {'✓' if ok else '✗'} A 小調五聲：第一個音 A2 原本猜 {before[0]} 弦 {before[1]} 格，"
+          f"點 6 弦 5 格固定後 → 後面每一步都在 5 格把位" + ("" if ok else f"：{shown}"))
+
+    tr = HandTracker()
+    tr.add(name_to_midi("C5"))
+    ok = not tr.pin_last(1, 3)
+    all_ok &= ok
+    print(f"  {'✓' if ok else '✗'} 點到這個音彈不出來的位置 → 不接受")
+
+    print(f"\n{'全部通過' if all_ok else '有測試沒過'}")
     return all_ok
 
 
