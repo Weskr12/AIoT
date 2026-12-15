@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 import tuner as T
+from notegate import NoteGate
 from position import HandTracker, candidates
 
 # ---------- 共用狀態（聽音執行緒寫入、網頁執行緒讀取） ----------
@@ -38,6 +39,8 @@ TAB_LEN = 12                 # 網頁上顯示最近幾個音的 TAB
 CONFIRM_FRAMES = 2           # 同一個新音連續出現幾幀才算「彈了一個新音」
 GAP_SEC = 1.0                # 兩個音相隔超過這個秒數（或中間有靜音）→ 視為停頓，換把位比較便宜
 RESET_SEC = 2.0              # 靜音超過這個秒數 → 當作新的一段樂句，把位推論重新開始
+OUTLIER_SEMITONES = 12       # 抗干擾：比最近的音高出超過幾個半音算離群（0 = 關閉）
+OUTLIER_SEC = 0.28           # 抗干擾：離群的高音要持續多久才接受（撐不到就忽略）
 
 
 def midi_name(m):
@@ -45,12 +48,15 @@ def midi_name(m):
 
 
 def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, history=(),
-            start_hand=None):
+            start_hand=None, gate=None):
     with LOCK:
         STATE.clear()
         STATE["state"] = state
         STATE["rms"] = round(float(rms), 5)
         STATE["start_hand"] = start_hand
+        if gate is not None and gate.ignored:
+            STATE["ignored"] = len(gate.ignored)
+            STATE["ignored_last"] = midi_name(gate.ignored[-1])[0]
         if state and note is not None:
             name, sol = midi_name(note)
             pl = tracker.placements
@@ -69,9 +75,10 @@ def feed(blocks):
     """把一連串 HOP 大小的音訊區塊送進 Tuner；偵測到新音就交給 HandTracker 推論把位"""
     tuner = T.Tuner()
     tracker = HandTracker(window=16)
+    gate = NoteGate(confirm_frames=CONFIRM_FRAMES, outlier_semitones=OUTLIER_SEMITONES,
+                    outlier_frames=max(CONFIRM_FRAMES, round(OUTLIER_SEC * T.SR / T.HOP)))
     buf = np.zeros(T.FRAME, dtype=np.float32)
     cur = None                   # 目前確認的音（MIDI）
-    pend, count = None, 0        # 候選新音與連續出現次數
     gap = True                   # 下一個音之前是否有停頓
     frames_since_note = 0
     gap_frames = int(GAP_SEC * T.SR / T.HOP)
@@ -97,6 +104,7 @@ def feed(blocks):
                 if tracker.notes:
                     history = (history + tracker.placements)[-TAB_LEN:]
                 tracker.set_start(fr if fr > 0 else 1)
+                gate.new_phrase()
                 cmd["reply"] = f"起始把位設在食指第 {tracker.start_hand} 格，下一段從這裡開始判斷"
             cmd["event"].set()
 
@@ -108,25 +116,26 @@ def feed(blocks):
         frames_since_note += 1
         since_live = 0 if state == "live" else since_live + 1
         if state is None:                        # 靜音：清掉目前的音，下一個音視為停頓後
-            cur, pend, count, gap = None, None, 0, True
+            gate.step(None, False)
+            cur, gap = None, True
             if since_live > reset_frames and tracker.notes:   # 停太久 → 新的一段樂句
                 history = (history + tracker.placements)[-TAB_LEN:]
                 tracker.reset()
-            publish(tuner.rms, start_hand=None if tracker.notes else tracker.start_hand)
+                gate.new_phrase()
+            publish(tuner.rms, start_hand=None if tracker.notes else tracker.start_hand, gate=gate)
             continue
         m = int(round(69 + 12 * np.log2(f / 440.0)))
-        if state == "live" and m != cur:
-            count = count + 1 if m == pend else 1
-            pend = m
-            if count >= CONFIRM_FRAMES:          # 確認彈了新音
-                tracker.add(m, gap or frames_since_note > gap_frames)
-                cur, pend, count, gap, frames_since_note = m, None, 0, False, 0
+        new = gate.step(m, state == "live")      # 確認新音＋抗干擾（離群高音要撐夠久）
+        if new is not None:
+            tracker.add(new, gap or frames_since_note > gap_frames)
+            gap, frames_since_note = False, 0
+        cur = gate.cur
         if cur is None:                          # 還沒確認任何音
-            publish(tuner.rms, start_hand=None if tracker.notes else tracker.start_hand)
+            publish(tuner.rms, start_hand=None if tracker.notes else tracker.start_hand, gate=gate)
             continue
         if m == cur:                             # 只有跟目前的音一致時才更新頻率與偏差
             last_f, last_c = f, (69 + 12 * np.log2(f / 440.0) - cur) * 100
-        publish(tuner.rms, state, last_f, last_c, cur, tracker, history)
+        publish(tuner.rms, state, last_f, last_c, cur, tracker, history, gate=gate)
 
 
 def mic_blocks(device):
@@ -153,7 +162,8 @@ def realtime(signal: np.ndarray, loop: bool):
 
 
 def demo_signal():
-    """示範：開放把位 C 大調音階 → 停頓 → 12 格把位樂句（E5 G4 D5 C5 D5 E5 F5 E5）"""
+    """示範：開放把位 C 大調音階 → 停頓 → 12 格把位樂句（E5 G4 D5 C5 D5 E5 F5 E5）
+    第一段裡混入 2 個短暫的高音干擾（測試抗干擾）"""
     phrases = [[48, 50, 52, 53, 55, 57, 59, 60],          # C3 ~ C4，開放把位
                [76, 67, 74, 72, 74, 76, 77, 76]]          # 12 格把位（食指橫按 12 格）
     parts = []
@@ -161,7 +171,13 @@ def demo_signal():
         for m in ph:
             parts.append(T.pluck(440 * 2 ** ((m - 69) / 12), dur=0.7, seed=m) * 0.3)
         parts.append(np.zeros(int(T.SR * 3.0), dtype=np.float32))   # 停頓（會清除畫面、換把位）
-    return np.concatenate(parts).astype(np.float32)
+    sig = np.concatenate(parts).astype(np.float32)
+    for t0, m, dur in ((0.7 + 0.25, 74, 0.13), (2.8 + 0.2, 79, 0.15)):   # D3 上的 D5、G3 上的 G5
+        t = np.arange(int(T.SR * dur)) / T.SR
+        b = 0.25 * np.sin(np.pi * t / dur) ** 2 * np.sin(2 * np.pi * 440 * 2 ** ((m - 69) / 12) * t)
+        i = int(t0 * T.SR)
+        sig[i:i + len(b)] += b.astype(np.float32)
+    return sig
 
 
 # ---------- 網頁 ----------
@@ -204,6 +220,7 @@ svg{width:100%;height:auto;display:block}
 #fb{cursor:pointer}
 .hint{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--mute);margin:6px 10px 0}
 #toast{color:var(--ok);font-weight:600;transition:opacity .3s}
+#ign{transition:color .3s}#ign.flash{color:var(--hit);font-weight:600}
 </style></head>
 <body><main id="app" class="idle">
 <section class="top">
@@ -213,7 +230,8 @@ svg{width:100%;height:auto;display:block}
     <div><div class="meter"><div class="zone"></div><div class="mid"></div><div class="needle" id="needle"></div></div>
       <div class="scale"><span>−50</span><span>−25</span><span>0 cents</span><span>+25</span><span>+50</span></div></div>
     <div class="row status"><span id="hz">— Hz</span><span id="cents"></span>
-      <span>音量 <span class="vol"><div id="vol"></div></span></span><span id="conn">連線中…</span></div>
+      <span>音量 <span class="vol"><div id="vol"></div></span></span><span id="conn">連線中…</span>
+      <span id="ign"></span></div>
   </div>
 </section>
 <section class="board"><svg id="fb" viewBox="0 0 1200 250" role="img" aria-label="吉他指板"></svg>
@@ -318,8 +336,14 @@ function drawTab(items){
 drawTab([]);
 
 // ---- 接收即時資料（切音符、把位推論都在 Python 端做） ----
+let ignCount=0;
 function update(d){
   const app=$("app");
+  if(d.ignored&&d.ignored!==ignCount){
+    ignCount=d.ignored;const g=$("ign");
+    g.textContent=`抗干擾：已忽略 ${d.ignored} 個離群高音（最近 ${d.ignored_last}）`;
+    g.classList.add("flash");setTimeout(()=>g.classList.remove("flash"),1200);
+  }
   $("vol").style.width=Math.max(0,Math.min(100,(20*Math.log10(Math.max(d.rms,1e-6))+60)/60*100))+"%";
   if(!d.state){app.className="idle";$("note").textContent="—";$("sol").innerHTML="&nbsp;";
     $("pos").textContent="等待彈奏";$("alt").textContent="";$("hz").textContent="— Hz";$("cents").textContent="";
@@ -408,6 +432,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global OUTLIER_SEMITONES, OUTLIER_SEC
     ap = argparse.ArgumentParser(description="吉他指板即時顯示")
     ap.add_argument("--device", type=int, default=None, help="麥克風裝置編號")
     ap.add_argument("--demo", action="store_true", help="播放內建示範旋律，不用麥克風")
@@ -415,9 +440,14 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="UNO Q 上用 0.0.0.0 讓手機連線")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--gate", type=float, default=T.RMS_GATE, help="音量門檻")
+    ap.add_argument("--outlier", type=int, default=OUTLIER_SEMITONES,
+                    help=f"抗干擾：高出幾個半音算離群，0 = 關閉（預設 {OUTLIER_SEMITONES}）")
+    ap.add_argument("--outlier-ms", type=int, default=int(OUTLIER_SEC * 1000),
+                    help=f"抗干擾：離群高音要持續幾毫秒才接受（預設 {int(OUTLIER_SEC * 1000)}）")
     ap.add_argument("--no-browser", action="store_true", help="不要自動打開瀏覽器")
     a = ap.parse_args()
     T.RMS_GATE = a.gate
+    OUTLIER_SEMITONES, OUTLIER_SEC = a.outlier, a.outlier_ms / 1000
 
     if a.demo:
         source = realtime(demo_signal(), loop=True)
