@@ -42,6 +42,7 @@ GAP_SEC = 1.0                # 兩個音相隔超過這個秒數（或中間有�
 RESET_SEC = 2.0              # 靜音超過這個秒數 → 當作新的一段樂句，把位推論重新開始
 OUTLIER_SEMITONES = 12       # 抗干擾：比最近的音高出超過幾個半音算離群（0 = 關閉）
 OUTLIER_SEC = 0.28           # 抗干擾：離群的高音要持續多久才接受（撐不到就忽略）
+ANCHOR_SEC = 60.0            # 滑鼠鎖定食指位置的時效：這麼久沒在那個把位彈任何音才自動解除
 KNOCK_FILTER = True          # 敲擊過濾：泛音太少或衰減太快（像敲到琴體）的聲音不算數
 DEBUG = False                # 在終端機印出每次判斷的理由
 
@@ -51,13 +52,15 @@ def midi_name(m):
 
 
 def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, history=(),
-            start_hand=None, gate=None, knocks=0):
+            start_hand=None, gate=None, knocks=0, anchor=None):
     with LOCK:
         STATE.clear()
         STATE["state"] = state
         STATE["rms"] = round(float(rms), 5)
         STATE["start_hand"] = start_hand
         STATE["knocks"] = knocks
+        if anchor and anchor[0]:
+            STATE["anchor"], STATE["anchor_left"] = anchor[0], int(anchor[1])
         if gate is not None and gate.ignored:
             STATE["ignored"] = len(gate.ignored)
             STATE["ignored_last"] = midi_name(gate.ignored[-1])[0]
@@ -108,6 +111,13 @@ def _feed(blocks):
     history = []                 # 之前樂句的結果（只顯示在 TAB 上，不再參與推論）
     since_live = 0               # 距離上一次真的聽到音（live）的幀數；保留顯示期間也算在內
     reset_frames = int(RESET_SEC * T.SR / T.HOP)
+    frame_no, anchor_last = 0, 0                 # 食指鎖定：最後一次「在鎖定的把位彈音」或點擊的幀
+    anchor_frames = int(ANCHOR_SEC * T.SR / T.HOP)
+
+    def anchor_info():
+        if tracker.anchor is None:
+            return None
+        return tracker.anchor, max(0, anchor_frames - (frame_no - anchor_last)) * T.HOP / T.SR
 
     def end_phrase():
         """一段樂句結束：結果留在 TAB 上，把位推論重新開始"""
@@ -118,27 +128,45 @@ def _feed(blocks):
 
     def handle_clicks():
         """處理網頁的滑鼠指令：彈奏中→固定目前這個音；沒在彈→設定起始把位"""
-        nonlocal history
+        nonlocal history, anchor_last
         while not CMDS.empty():
             cmd = CMDS.get_nowait()
+            if cmd.get("clear"):
+                tracker.set_anchor(None)
+                cmd["reply"] = "已解除食指鎖定"
+                cmd["event"].set()
+                continue
             st, fr = cmd["s"], cmd["f"]
+            lock = f"，食指鎖定在第 {max(1, fr)} 格（{int(ANCHOR_SEC)} 秒沒在這裡彈才解除）"
             if cur is not None and tracker.notes:
                 name = midi_name(tracker.notes[-1])[0]
                 if tracker.pin_last(st, fr):
-                    hand = "（空弦，手的位置不限）" if fr == 0 else f"，食指移到第 {fr} 格"
-                    cmd["reply"] = f"已把 {name} 固定在 {st} 弦{'空弦' if fr == 0 else f'第 {fr} 格'}{hand}"
+                    where = f"{st} 弦{'空弦' if fr == 0 else f'第 {fr} 格'}"
+                    if fr > 0:
+                        tracker.set_anchor(fr)
+                        anchor_last = frame_no
+                        cmd["reply"] = f"已把 {name} 固定在 {where}{lock}"
+                    else:
+                        cmd["reply"] = f"已把 {name} 固定在 {where}（空弦不鎖定手的位置）"
                 else:
                     cmd["reply"] = f"{name} 沒辦法在 {st} 弦第 {fr} 格彈（請點空心圓）"
             else:
                 if tracker.notes:
                     history = (history + tracker.placements)[-TAB_LEN:]
                 tracker.set_start(fr if fr > 0 else 1)
+                tracker.set_anchor(fr if fr > 0 else 1)
+                anchor_last = frame_no
                 gate.new_phrase()
-                cmd["reply"] = f"起始把位設在食指第 {tracker.start_hand} 格，下一段從這裡開始判斷"
+                cmd["reply"] = f"下一段從這裡開始{lock}"
             cmd["event"].set()
 
     for block in blocks:
+        frame_no += 1
         handle_clicks()
+        if tracker.anchor is not None and frame_no - anchor_last > anchor_frames:
+            tracker.set_anchor(None)                 # 太久沒在鎖定的把位彈 → 自動解除
+            if DEBUG:
+                print(f"[解除] 食指鎖定（{int(ANCHOR_SEC)} 秒沒在那個把位彈）")
         buf = np.roll(buf, -T.HOP)
         buf[-T.HOP:] = block
         f, state = tuner.process(buf)
@@ -152,7 +180,7 @@ def _feed(blocks):
             if since_live > reset_frames and tracker.notes:   # 停太久 → 新的一段樂句
                 end_phrase()
             publish(tuner.rms, start_hand=None if tracker.notes else tracker.start_hand, gate=gate,
-                    knocks=knocks)
+                    knocks=knocks, anchor=anchor_info())
             continue
         m = int(round(69 + 12 * np.log2(f / 440.0)))
         live = state == "live"
@@ -174,22 +202,24 @@ def _feed(blocks):
             end_phrase()
             gate.step(None, False)
             cur, gap = None, True
-            publish(tuner.rms, start_hand=tracker.start_hand, gate=gate, knocks=knocks)
+            publish(tuner.rms, start_hand=tracker.start_hand, gate=gate, knocks=knocks, anchor=anchor_info())
             continue
         new = gate.step(m, live)                 # 確認新音＋抗干擾（離群高音要撐夠久）
         if new is not None and DEBUG:
             print(f"[新音] {midi_name(new)[0]:<4} {f:7.1f} Hz")
         if new is not None:
             tracker.add(new, gap or frames_since_note > gap_frames)
+            if tracker.anchor is not None and tracker.placements[-1].hand == tracker.anchor:
+                anchor_last = frame_no               # 在鎖定的把位彈了音 → 時效重新計算
             gap, frames_since_note = False, 0
         cur = gate.cur
         if cur is None:                          # 還沒確認任何音
             publish(tuner.rms, start_hand=None if tracker.notes else tracker.start_hand, gate=gate,
-                    knocks=knocks)
+                    knocks=knocks, anchor=anchor_info())
             continue
         if m == cur:                             # 只有跟目前的音一致時才更新頻率與偏差
             last_f, last_c = f, (69 + 12 * np.log2(f / 440.0) - cur) * 100
-        publish(tuner.rms, state, last_f, last_c, cur, tracker, history, gate=gate, knocks=knocks)
+        publish(tuner.rms, state, last_f, last_c, cur, tracker, history, gate=gate, knocks=knocks, anchor=anchor_info())
 
 
 def mic_blocks(device):
@@ -278,6 +308,8 @@ svg{width:100%;height:auto;display:block}
 #fb{cursor:pointer}
 .hint{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--mute);margin:6px 10px 0}
 #toast{color:var(--ok);font-weight:600;transition:opacity .3s}
+#unlock{font:inherit;font-size:13px;padding:3px 10px;border-radius:8px;border:1px solid var(--ok);
+  background:transparent;color:var(--ok);cursor:pointer}
 #ign,#knk{transition:color .3s}#ign.flash,#knk.flash{color:var(--hit);font-weight:600}
 </style></head>
 <body><main id="app" class="idle">
@@ -293,8 +325,9 @@ svg{width:100%;height:auto;display:block}
   </div>
 </section>
 <section class="board"><svg id="fb" viewBox="0 0 1200 250" role="img" aria-label="吉他指板"></svg>
-<div class="hint"><span>滑鼠：彈奏中點空心圓 → 把目前的音固定在那裡（那一格視為食指）；沒在彈時點任一格 → 設定起始把位</span>
-<span id="toast"></span></div></section>
+<div class="hint"><span>滑鼠：彈奏中點空心圓 → 固定目前的音，並把食指鎖定在那一格；沒在彈時點任一格 → 鎖定食指位置。
+在鎖定的把位彈音就一直有效，太久沒在那裡彈才自動解除。</span>
+<span><button id="unlock" style="display:none">解除鎖定</button> <span id="toast"></span></span></div></section>
 <section class="tabcard"><div class="tabtitle">最近彈的音（TAB 譜）：後面的音出現後，前面的位置可能被修正</div>
 <svg id="tab" viewBox="0 0 1200 200" role="img" aria-label="TAB 譜"></svg></section>
 </main>
@@ -357,11 +390,12 @@ svg.addEventListener("mouseleave",()=>hoverG.innerHTML="");
 let toastTimer=null;
 function toast(msg){const t=$("toast");t.textContent=msg;t.style.opacity=1;clearTimeout(toastTimer);
   toastTimer=setTimeout(()=>t.style.opacity=0,4000)}
-svg.addEventListener("click",async e=>{
-  const c=cellAt(e);if(!c)return;
-  try{const r=await fetch("/pin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(c)});
+async function post(body){
+  try{const r=await fetch("/pin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     toast((await r.json()).msg)}catch(err){toast("送出失敗："+err)}
-});
+}
+svg.addEventListener("click",e=>{const c=cellAt(e);if(c)post(c)});
+$("unlock").addEventListener("click",()=>post({clear:true}));
 function drawDots(cands,pos,dim){
   dots.innerHTML="";
   cands.forEach(c=>{
@@ -397,6 +431,8 @@ drawTab([]);
 let ignCount=0, knkCount=0;
 function update(d){
   const app=$("app");
+  $("unlock").style.display=d.anchor?"inline-block":"none";
+  const lock=d.anchor?`食指鎖定第 ${d.anchor} 格（${d.anchor_left} 秒內沒在這裡彈就解除）`:"";
   if(d.knocks&&d.knocks!==knkCount){
     knkCount=d.knocks;const k=$("knk");
     k.textContent=`已擋掉敲擊／雜音 ${d.knocks} 次`;
@@ -411,7 +447,8 @@ function update(d){
   if(!d.state){app.className="idle";$("note").textContent="—";$("sol").innerHTML="&nbsp;";
     $("pos").textContent="等待彈奏";$("alt").textContent="";$("hz").textContent="— Hz";$("cents").textContent="";
     $("needle").style.opacity=0;dots.innerHTML="";
-    if(d.start_hand)drawHand(d.start_hand,true,`起始把位：食指第 ${d.start_hand} 格`);else handG.innerHTML="";
+    if(d.anchor)drawHand(d.anchor,true,lock);
+    else if(d.start_hand)drawHand(d.start_hand,true,`起始把位：食指第 ${d.start_hand} 格`);else handG.innerHTML="";
     return}
   const dim=d.state==="hold";
   app.className=dim?"hold":"";
@@ -420,7 +457,7 @@ function update(d){
   $("cents").textContent=(d.cents>=0?"+":"")+d.cents.toFixed(1)+" cents";
   const nd=$("needle");nd.style.opacity=1;nd.style.left=(50+Math.max(-50,Math.min(50,d.cents)))+"%";
   nd.style.background=Math.abs(d.cents)<=5?C("--ok"):C("--hit");
-  drawHand(d.hand,dim);
+  drawHand(d.hand,dim,d.anchor?(d.hand===d.anchor?lock:`左手：食指第 ${d.hand} 格（${lock}）`):null);
   drawDots(d.cands,d.pos,dim);
   $("pos").textContent=label(d.pos);
   const others=d.cands.filter(c=>!(c[0]===d.pos[0]&&c[1]===d.pos[1])).map(label);
@@ -449,7 +486,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", 0))
             data = json.loads(self.rfile.read(n) or b"{}")
-            cmd = {"s": int(data["s"]), "f": int(data["f"]), "event": threading.Event(), "reply": None}
+            if data.get("clear"):
+                cmd = {"clear": True, "event": threading.Event(), "reply": None}
+            else:
+                cmd = {"s": int(data["s"]), "f": int(data["f"]), "event": threading.Event(), "reply": None}
         except (ValueError, KeyError):
             self.send_error(400)
             return
@@ -495,7 +535,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global OUTLIER_SEMITONES, OUTLIER_SEC, KNOCK_FILTER, DEBUG
+    global OUTLIER_SEMITONES, OUTLIER_SEC, KNOCK_FILTER, DEBUG, ANCHOR_SEC
     ap = argparse.ArgumentParser(description="吉他指板即時顯示")
     ap.add_argument("--device", type=int, default=None, help="麥克風裝置編號")
     ap.add_argument("--demo", action="store_true", help="播放內建示範旋律，不用麥克風")
@@ -507,6 +547,8 @@ def main():
                     help=f"抗干擾：高出幾個半音算離群，0 = 關閉（預設 {OUTLIER_SEMITONES}）")
     ap.add_argument("--outlier-ms", type=int, default=int(OUTLIER_SEC * 1000),
                     help=f"抗干擾：離群高音要持續幾毫秒才接受（預設 {int(OUTLIER_SEC * 1000)}）")
+    ap.add_argument("--anchor-sec", type=float, default=ANCHOR_SEC,
+                    help=f"滑鼠鎖定食指位置的時效：幾秒沒在那個把位彈才自動解除（預設 {int(ANCHOR_SEC)}）")
     ap.add_argument("--no-knock-filter", action="store_true", help="關閉敲擊過濾")
     ap.add_argument("--debug", action="store_true", help="在終端機印出每次擋掉／接受的理由")
     ap.add_argument("--no-browser", action="store_true", help="不要自動打開瀏覽器")
@@ -514,6 +556,7 @@ def main():
     T.RMS_GATE = a.gate
     OUTLIER_SEMITONES, OUTLIER_SEC = a.outlier, a.outlier_ms / 1000
     KNOCK_FILTER, DEBUG = not a.no_knock_filter, a.debug
+    ANCHOR_SEC = a.anchor_sec
 
     if a.demo:
         source = realtime(demo_signal(), loop=True)

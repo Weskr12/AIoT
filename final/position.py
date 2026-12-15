@@ -40,6 +40,7 @@ LOW_STRETCH_BACK = 0.3   # 低把位（食指 ≤ 3 格）時食指往前伸一�
 LOW_POSITION_FLAT = 0.1  # 低把位（食指 ≤ 3 格，開放把位）四根手指一指一格，成本都一樣
 HOP_COST = 0.3           # 連續兩個音「同一格、不同弦」卻不是用食指 → 手指要跳弦，加成本
                          # （反過來說：同一格在不同弦上反覆出現 → 那一格是食指橫按）
+ANCHOR_COST = 0.5        # 滑鼠鎖定食指位置後，每個音離開那個把位要多付的成本（彈不到的音仍會去別處）
 INERTIA = 0.08           # 即時用：已經判斷過的音改判到別的把位要多付的成本（避免畫面閃動）
 INF = float("inf")
 
@@ -88,13 +89,15 @@ def transition(a, b, gap: bool = False) -> float:
 def decode(midis: list[int], gaps: list[bool] | None = None,
            prior: list[int | None] | None = None,
            fixed: list[tuple | None] | None = None,
-           start_hand: int | None = None) -> list[Placement]:
+           start_hand: int | None = None,
+           anchor: int | None = None) -> list[Placement]:
     """Viterbi：找整段成本最低的「把位＋弦＋格」序列
     gaps[i]    = True 表示第 i 個音之前有停頓
     prior[i]   = 上一次判斷這個音時的食指位置（即時模式的慣性用；None 表示新音）
     fixed[i]   = 使用者用滑鼠指定的 (弦, 格, 食指位置)；這個音只能在那裡（None 表示不限制）
                  點的那一格視為食指位置（空弦則不限制手的位置）
-    start_hand = 使用者指定的起始把位（食指在第幾格）；第一個音從這裡「移過去」要付換把位成本"""
+    start_hand = 使用者指定的起始把位（食指在第幾格）；第一個音從這裡「移過去」要付換把位成本
+    anchor     = 使用者鎖定的食指位置；每個音不在這個把位都要多付 ANCHOR_COST"""
     if not midis:
         return []
     gaps = gaps or [False] * len(midis)
@@ -114,6 +117,8 @@ def decode(midis: list[int], gaps: list[bool] | None = None,
                     continue
                 if prior[i] is not None and p != prior[i] and fixed[i] is None:
                     e += INERTIA
+                if anchor is not None and p != anchor:
+                    e += ANCHOR_COST
                 out.append(((p, s, f), e))
         if not out and fixed[i] is not None:              # 指定的位置不合法 → 當作沒指定
             fixed[i] = None
@@ -123,7 +128,7 @@ def decode(midis: list[int], gaps: list[bool] | None = None,
     keep = [i for i in range(len(midis)) if candidates(midis[i])]
     if len(keep) < len(midis):                            # 彈不出來的音不參與推論
         sub = decode([midis[i] for i in keep], [gaps[i] for i in keep],
-                     [prior[i] for i in keep], [fixed[i] for i in keep], start_hand)
+                     [prior[i] for i in keep], [fixed[i] for i in keep], start_hand, anchor)
         return sub
     fixed = list(fixed)
     layer = states(0)
@@ -159,9 +164,11 @@ class HandTracker:
         self.fixed: list[tuple | None] = []
         self.placements: list[Placement] = []
         self.start_hand: int | None = None
+        self.anchor: int | None = None     # 滑鼠鎖定的食指位置（換樂句也保留，由外部決定何時解除）
 
     def _decode(self, prior):
-        self.placements = decode(self.notes, self.gaps, prior, self.fixed, self.start_hand)
+        self.placements = decode(self.notes, self.gaps, prior, self.fixed, self.start_hand,
+                                 self.anchor)
         return self.placements
 
     def add(self, midi: int, gap: bool = False) -> list[Placement]:
@@ -191,7 +198,14 @@ class HandTracker:
         self.reset()
         self.start_hand = max(1, min(hand, POSITIONS[-1]))
 
+    def set_anchor(self, hand: int | None):
+        """滑鼠鎖定食指位置（None＝解除）；已經彈過的音也依新的鎖定重新推論"""
+        self.anchor = None if hand is None else max(1, min(hand, POSITIONS[-1]))
+        if self.notes:
+            self._decode([pl.hand for pl in self.placements])
+
     def reset(self):
+        """新的一段樂句：清掉音符與起始把位，但保留滑鼠鎖定（anchor）"""
         self.notes, self.gaps, self.fixed, self.placements = [], [], [], []
         self.start_hand = None
 
@@ -313,6 +327,36 @@ def selftest():
     ok = not tr.pin_last(1, 3)
     all_ok &= ok
     print(f"  {'✓' if ok else '✗'} 點到這個音彈不出來的位置 → 不接受")
+
+    # 食指鎖定
+    print("\n食指鎖定：")
+    def play(tr, seq):
+        out = []
+        for m, g in zip(*parse(seq)):
+            pl = tr.add(m, g)
+            out.append((pl[-1].string, pl[-1].fret))
+        return out
+    tr = HandTracker()
+    tr.set_anchor(5)
+    a = play(tr, CASES[2][1])
+    tr.reset()                                              # 換一段樂句
+    b = play(tr, "C4 D4 E4 G4 A4")
+    ok = a == CASES[2][2] and b == [(3, 5), (3, 7), (2, 5), (2, 8), (1, 5)]
+    all_ok &= ok
+    print(f"  {'✓' if ok else '✗'} 鎖定第 5 格：A 小調五聲每一步都在 5 格；換一段樂句後 C4 D4 E4 G4 A4 仍在 5 格"
+          + ("" if ok else f"\n     {a}\n     {b}"))
+    tr = HandTracker()
+    tr.set_anchor(5)
+    c = play(tr, "A4 C5 E5 G5")                             # E5、G5 在 5 格把位彈不到
+    ok = c[0] == (1, 5) and c[1] == (1, 8) and all(f >= 9 for _, f in c[2:])
+    all_ok &= ok
+    print(f"  {'✓' if ok else '✗'} 鎖定第 5 格時，5 格把位彈不到的音（E5、G5）仍會判到別處：{c}")
+    tr.set_anchor(None)
+    tr.reset()
+    d = play(tr, CASES[1][1])
+    ok = d == CASES[1][2]
+    all_ok &= ok
+    print(f"  {'✓' if ok else '✗'} 解除鎖定後恢復正常判斷（開放把位 C 大調）")
 
     print(f"\n{'全部通過' if all_ok else '有測試沒過'}")
     return all_ok
