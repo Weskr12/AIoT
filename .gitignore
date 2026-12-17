@@ -12,3 +12,8 @@ snapshots/
 *.eim
 # 指板顯示的錄音（聲音＋畫面＋樂譜），不進版控
 recordings/
+
+# UNO Q 測試產生的檔案
+unoq_test_report.txt
+mic_test.wav
+final/board/runner.conf

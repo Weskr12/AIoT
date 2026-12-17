@@ -163,6 +163,7 @@ class HandTracker:
         self.gaps: list[bool] = []
         self.fixed: list[tuple | None] = []
         self.placements: list[Placement] = []
+        self.done: list[Placement] = []      # 滑出視窗的音（把位已定案，TAB 還要顯示）
         self.start_hand: int | None = None
         self.anchor: int | None = None     # 滑鼠鎖定的食指位置（換樂句也保留，由外部決定何時解除）
 
@@ -180,6 +181,7 @@ class HandTracker:
         self.fixed.append(None)
         if len(self.notes) > self.window:                 # 視窗滑動：被移出的音的把位變成新的起點
             self.start_hand = self.placements[0].hand
+            self.done.append(self.placements[0])          # 移出視窗的音保留下來，TAB 才不會掉音
             self.notes, self.gaps, self.fixed = (x[-self.window:] for x in
                                                  (self.notes, self.gaps, self.fixed))
             prior = prior[-self.window:]
@@ -204,9 +206,13 @@ class HandTracker:
         if self.notes:
             self._decode([pl.hand for pl in self.placements])
 
+    def phrase(self) -> list[Placement]:
+        """這段樂句的全部音（已滑出視窗的＋視窗內的），給 TAB 顯示用"""
+        return self.done + self.placements
+
     def reset(self):
         """新的一段樂句：清掉音符與起始把位，但保留滑鼠鎖定（anchor）"""
-        self.notes, self.gaps, self.fixed, self.placements = [], [], [], []
+        self.notes, self.gaps, self.fixed, self.placements, self.done = [], [], [], [], []
         self.start_hand = None
 
 

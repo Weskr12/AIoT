@@ -9,6 +9,8 @@
     python3 fretboard.py --demo           不用麥克風，播放內建示範旋律
     python3 fretboard.py --wav song.wav   播放 WAV 檔
     python3 fretboard.py --host 0.0.0.0   讓同一個 Wi-Fi 的手機也能連（UNO Q 上用）
+    python3 fretboard.py --alsa           用 arecord 收音（UNO Q：不用裝 sounddevice）
+    arecord … | python3 fretboard.py --stdin   從管線讀聲音（UNO Q 用 Docker 時）
 """
 from __future__ import annotations
 
@@ -80,7 +82,7 @@ def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, histor
             STATE["ignored"] = len(gate.ignored)
             STATE["ignored_last"] = midi_name(gate.ignored[-1])[0]
         if not state:                    # 靜音時也送出完整紀錄（之前的樂句＋這段樂句）
-            pl = list(history) + (tracker.placements if tracker is not None else [])
+            pl = list(history) + (tracker.phrase() if tracker is not None else [])
             STATE["tab"] = [{"name": midi_name(x.midi)[0], "s": x.string, "f": x.fret, "hand": x.hand}
                             for x in pl[-TAB_LEN:]]
         if state and note is not None:
@@ -92,7 +94,7 @@ def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, histor
                 pos=[cur.string, cur.fret], hand=cur.hand,
                 cands=[list(c) for c in candidates(note)],
                 tab=[{"name": midi_name(x.midi)[0], "s": x.string, "f": x.fret, "hand": x.hand}
-                     for x in (list(history) + pl)[-TAB_LEN:]])
+                     for x in (list(history) + tracker.phrase())[-TAB_LEN:]])
         SEQ[0] += 1
 
 
@@ -146,7 +148,7 @@ def _feed(blocks):
     def end_phrase():
         """一段樂句結束：結果留在 TAB 上，把位推論重新開始"""
         nonlocal history
-        history = (history + tracker.placements)[-TAB_LEN:]
+        history = (history + tracker.phrase())[-TAB_LEN:]
         tracker.reset()
         gate.new_phrase()
 
@@ -246,7 +248,7 @@ def _feed(blocks):
                     cmd["reply"] = f"{name} 沒辦法在 {st} 弦第 {fr} 格彈（請點空心圓）"
             else:
                 if tracker.notes:
-                    history = (history + tracker.placements)[-TAB_LEN:]
+                    history = (history + tracker.phrase())[-TAB_LEN:]
                 tracker.set_start(fr if fr > 0 else 1)
                 tracker.set_anchor(fr if fr > 0 else 1)
                 anchor_last = frame_no
@@ -425,6 +427,53 @@ def mic_blocks(device):
         while True:
             block, _ = stream.read(T.HOP)
             yield block[:, 0]
+
+
+def alsa_device() -> str:
+    """找第一個能錄音的 ALSA 裝置（USB 麥克風），回傳 plughw:卡,裝置（plughw 會自動轉取樣率和聲道數）"""
+    import re
+    import subprocess
+    out = subprocess.run(["arecord", "-l"], capture_output=True, text=True).stdout
+    m = re.search(r"card (\d+):.*?device (\d+):", out)
+    if not m:
+        raise SystemExit("找不到錄音裝置：請插上 USB 麥克風（arecord -l 看得到才行）")
+    return f"plughw:{m.group(1)},{m.group(2)}"
+
+
+def raw_blocks(f):
+    """從檔案／管線讀 16-bit 單聲道 PCM（T.SR Hz），每次 HOP 個樣本"""
+    need = T.HOP * 2
+    buf = b""
+    while True:
+        chunk = f.read(need - len(buf))
+        if not chunk:
+            return
+        buf += chunk
+        if len(buf) == need:
+            yield np.frombuffer(buf, np.int16).astype(np.float32) / 32768
+            buf = b""
+
+
+def alsa_blocks(device):
+    """用 arecord 收音（UNO Q 等 Linux 板子：不用裝 PortAudio／sounddevice）"""
+    import subprocess
+    if device in (None, "auto"):
+        device = alsa_device()
+    print(f"麥克風（ALSA）：{device}")
+    cmd = ["arecord", "-q", "-D", device, "-f", "S16_LE", "-r", str(T.SR), "-c", "1", "-t", "raw",
+           "--buffer-time=200000"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    try:
+        yield from raw_blocks(p.stdout)
+    finally:
+        p.kill()
+
+
+def stdin_blocks():
+    """從標準輸入讀聲音（例：arecord ... | docker run -i ... fretboard.py --stdin）"""
+    import sys
+    print(f"從標準輸入讀聲音：16-bit 單聲道 {T.SR} Hz")
+    yield from raw_blocks(sys.stdin.buffer)
 
 
 def recording(blocks, path):
@@ -1331,6 +1380,10 @@ def main():
     ap.add_argument("--demo", action="store_true", help="播放內建示範旋律，不用麥克風")
     ap.add_argument("--demo-rhythm", action="store_true", help="節奏示範：跟著 90 BPM 節拍器彈小星星，畫成五線譜")
     ap.add_argument("--wav", help="播放 WAV 檔")
+    ap.add_argument("--alsa", nargs="?", const="auto", metavar="DEVICE",
+                    help="用 arecord 收音（UNO Q 用）；不給裝置就自動找 USB 麥克風，例：--alsa plughw:1,0")
+    ap.add_argument("--stdin", action="store_true",
+                    help=f"從標準輸入讀 16-bit 單聲道 {T.SR} Hz 的聲音（例：arecord … | python3 fretboard.py --stdin）")
     ap.add_argument("--host", default="127.0.0.1", help="UNO Q 上用 0.0.0.0 讓手機連線")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--gate", type=float, default=T.RMS_GATE, help="音量門檻")
@@ -1362,8 +1415,19 @@ def main():
         source = realtime(demo_signal(), loop=True)
     elif a.wav:
         source = realtime(T.read_wav(a.wav), loop=True)
+    elif a.stdin:
+        source = stdin_blocks()
+    elif a.alsa:
+        source = alsa_blocks(a.alsa)
     else:
-        source = mic_blocks(a.device)
+        try:
+            import sounddevice  # noqa: F401
+            source = mic_blocks(a.device)
+        except (ImportError, OSError):          # 沒裝 sounddevice／PortAudio（例如 UNO Q）→ 改用 arecord
+            import shutil
+            if not shutil.which("arecord"):
+                raise SystemExit("沒有 sounddevice 也沒有 arecord：請 pip install sounddevice，或在 Linux 上裝 alsa-utils")
+            source = alsa_blocks("auto")
     if a.record:
         source = recording(source, a.record)
     threading.Thread(target=feed, args=(source,), daemon=True).start()

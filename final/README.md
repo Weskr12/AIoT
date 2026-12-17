@@ -200,6 +200,13 @@ flowchart LR
 加 `--debug` 會在終端機印出每個新音的判斷方式（撥弦／音高穩定／重複撥弦）、通量和音量，以及每次擋掉的理由。
 加 `--record 檔名.wav` 會把收到的聲音錄下來，可以之後用 `--wav 檔名.wav` 重播，重現問題。
 
+### TAB 長樂句掉音的修正
+
+指法推論（`HandTracker`）只對最近 16 個音整段重新解，超過 16 個音的音會滑出視窗；原本滑出的音沒有保留，
+所以**不停頓連續彈超過 16 個音**時，TAB 會一直吃掉這段樂句前面的音（樂句結束時也只把最後 16 個音存進紀錄）。
+現在滑出視窗的音（把位已定案）會保留在 `HandTracker.done`，TAB 和樂句紀錄都用 `phrase()`＝已定案＋視窗內的全部音。
+回歸測試：32 個音不停頓 → TAB 32 個全對；56 個音 → 最後 48 個全對；中間有停頓的 24 個音 → 全對。
+
 ### 「彈不同音卻卡在同一個音」的修正
 
 新的音沒被接受時，畫面會保留上一個音，看起來就像卡住。模擬筆電麥克風（低頻衰減）、小聲、空弦共振等情況，
@@ -338,7 +345,7 @@ Windows 可以直接雙擊 `run_fretboard.bat`。
 ### 一般用法（電腦或 UNO Q）
 
 ```bash
-pip install -r requirements.txt     # UNO Q 上還需要 sudo apt install libportaudio2
+pip install -r requirements.txt     # UNO Q 上不需要：見下面「在 Arduino UNO Q 上執行」
 python3 tuner.py --selftest         # 合成撥弦音自我測試，不需要麥克風
 python3 tuner.py --list-devices     # 列出音訊裝置
 python3 tuner.py --device 1         # 指定裝置，顯示彈出的任何音
@@ -346,6 +353,53 @@ python3 tuner.py --mode string      # 標準調弦模式
 python3 tuner.py --string A2        # 只調 A 弦
 python3 tuner.py --wav test.wav     # 用 16-bit PCM WAV 測試
 ```
+
+### 在 Arduino UNO Q 上執行
+
+UNO Q 跑 Debian Linux（4 核 Cortex-A53），整套系統可以直接在板子上跑：板子插 USB 麥克風收音、做音高偵測和轉譜，
+同一個 Wi-Fi 的電腦或手機用瀏覽器打開 `http://<板子IP>:8000/` 就是同一個網頁介面（指板、五線譜、TAB、節拍器、錄製）。
+節拍器的聲音和回放在看網頁的那台裝置上播放，所以延遲校正要在那台裝置上做一次。
+
+```mermaid
+flowchart LR
+    M["USB 麥克風"] --> A["arecord（ALSA）"] --> F["fretboard.py<br/>音高 → 新音 → 指法 → 節奏"]
+    F -- "HTTP + SSE<br/>Wi-Fi" --> B["電腦／手機瀏覽器"]
+```
+
+**一鍵部署（Windows）**：雙擊 `deploy_unoq.bat`，輸入板子的 `帳號@IP`（預設 `arduino@192.168.0.7`）和密碼。它會：
+
+1. 把程式打包上傳到板子的 `~/guitar`
+2. 在板子上執行 `board/setup.sh`：找 Python 和 numpy、找麥克風並錄 4 秒（這時撥幾下弦）、跑 `unoq_test.py` 完整測試
+3. 問要不要直接啟動（Y＝用麥克風、D＝示範旋律）
+
+不需要 sudo、不需要裝套件：
+- **Python**：板子本身的 python3 有 numpy 就直接用；沒有的話改用 App Lab 內建的 Docker 映像檔
+  `python-apps-base`（裡面已有 numpy，期中專題的辨識也是用它）；都不行才試 `pip install --user numpy`
+- **麥克風**：用 ALSA 的 `arecord` 收音（`--alsa`，自動找第一個 USB 錄音裝置、用 `plughw` 自動轉成 44.1 kHz 單聲道），
+  不需要 PortAudio／sounddevice；用 Docker 時板子上的 `arecord` 經過管線把聲音送進容器（`--stdin`）
+- 電腦上沒裝 sounddevice 時，`fretboard.py` 也會自動改用 `arecord`
+
+在板子上手動操作：
+
+```bash
+cd ~/guitar
+sh board/setup.sh                     # 檢查環境＋完整測試（報告存在 unoq_test_report.txt）
+sh board/run.sh                       # 用 USB 麥克風啟動
+sh board/run.sh --demo                # 沒有麥克風：播放示範旋律
+MIC=plughw:1,0 PORT=8080 sh board/run.sh --release normal   # 指定麥克風、連接埠、其他參數
+```
+
+`unoq_test.py` 的測試項目：
+
+| 項目 | 內容 |
+|---|---|
+| 自我測試 | 8 個模組的自我測試（音高、新音判斷、敲擊過濾、指法、節奏、延遲校正、錄製） |
+| 處理速度 | 每 46 ms 的聲音要花多久處理；99% 的區塊要在 28 ms（46 ms 的 60%）內處理完才算通過 |
+| 網頁伺服器 | 用示範旋律啟動，檢查網頁、離線五線譜程式庫、錄音清單、即時音符串流（每秒約 22 次更新） |
+| 麥克風 | 分析 setup.sh 錄的 4 秒：音量和抓到的音高 |
+
+在雲端 x86 上模擬板子（假的 `arecord`／`docker` 送出示範旋律）：兩種 Python 路線、`--alsa`／`--stdin`／自動改用 arecord 都測過，
+14/14 通過；每塊處理中位數 0.7 ms、99% 2.2 ms（即時的 58 倍）。
 
 ### 靈敏度參數
 
@@ -396,6 +450,9 @@ UNO Q 本身沒有麥克風，需要透過有外接供電的 USB-C hub 接 USB �
 |---|---|
 | `tuner.py` | 調音器本體（YIN、調音邏輯、即時 / WAV / 自我測試三種模式） |
 | `run_tuner.bat` | Windows 一鍵執行調音器 |
+| `deploy_unoq.bat` | Windows 一鍵上傳到 UNO Q、在板子上跑完整測試、啟動 |
+| `board/setup.sh`、`board/run.sh`、`board/common.sh` | UNO Q 上的環境檢查＋測試、啟動腳本 |
+| `unoq_test.py` | 完整測試（自我測試、處理速度、網頁伺服器、麥克風），報告存成 `unoq_test_report.txt` |
 | `fretboard.py` | 指板即時顯示（網頁伺服器＋SVG 指板＋TAB） |
 | `position.py` | 把位推論（Viterbi）與 7 組指法測試 |
 | `recorder.py` | 錄製（WAV＋畫面快照＋樂譜）、錄音清單、檔案存取與刪除 |

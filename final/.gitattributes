@@ -1,0 +1,3 @@
+# 板子上執行的腳本一定要 LF，Windows 批次檔用 CRLF
+*.sh text eol=lf
+*.bat text eol=crlf
