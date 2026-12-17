@@ -633,6 +633,12 @@ svg{width:100%;height:auto;display:block}
     <button id="rpgo" class="go">▶ 回放錄音</button>
     <button id="recdel" class="btn" style="border-color:#c0392b;color:#c0392b">刪除</button>
     <span id="rpstat" style="color:var(--mute);font-size:13px"></span>
+  </div>
+  <div class="row2">
+    <label>原聲音量 <input id="rva" class="rv" type="range" min="0" max="300" value="100" style="width:110px"> <span id="rvav">100%</span></label>
+    <label>樂譜音量 <input id="rvs" class="rv" type="range" min="0" max="300" value="100" style="width:110px"> <span id="rvsv">100%</span></label>
+    <label>節拍器聲 <input id="rvc" class="rv" type="range" min="0" max="300" value="60" style="width:110px"> <span id="rvcv">60%</span></label>
+    <button id="rpexp" class="btn">⬇ 照這個設定輸出 WAV</button>
     <span id="reclinks"></span>
   </div>
 </section>
@@ -870,30 +876,39 @@ function playNote(ctx,dest,t,midi,dur){
   o.connect(lp).connect(g).connect(dest);o.start(t);o.stop(t+dur+0.08);
   return o;
 }
-function schedulePlayback(ctx,sc,t0,speed,withClick){
+function outChain(ctx){
+  // 柔性限幅 → 喇叭；回傳入口。|x|≤0.6 完全不改（100% 就是原本的音量），
+  // 超過才平滑地壓到 1 以下：音量開到 300%、好幾個聲音疊在一起也不會破音。
+  // （不用 DynamicsCompressor：它會自動加 makeup gain，原聲會被放大約 1.5 倍）
+  const R=4, K=0.6, N=8193, curve=new Float32Array(N);
+  for(let i=0;i<N;i++){const x=(i/(N-1)*2-1)*R, a=Math.abs(x);
+    curve[i]=Math.sign(x)*(a<=K?a:K+(1-K)*Math.tanh((a-K)/(1-K)))}
+  const pre=ctx.createGain();pre.gain.value=1/R;          // WaveShaper 只吃 -1～1，先縮小再查表
+  const soft=ctx.createWaveShaper();soft.curve=curve;
+  pre.connect(soft).connect(ctx.destination);
+  return pre;
+}
+function schedulePlayback(ctx,sc,t0,speed,withClick,out){
   // 回傳每個記號的開始時間（秒），讓畫面跟著標顏色
+  // out={notes,click}：音符和節拍器聲各自送到指定的音量節點（回放錄音、輸出用）；沒給就用樂譜卡片的音量
   const step=60/sc.bpm*4/sc.sub/speed, play=sc.play, times=[], nodes=[];
-  // 總音量 → 限幅器 → 柔性削波 → 喇叭（音量開到最大、好幾個音疊在一起也不會破音）
-  const master=ctx.createGain();master.gain.value=(+($("pvol")?$("pvol").value:100))/100;
-  const lim=ctx.createDynamicsCompressor();
-  lim.threshold.value=-6;lim.knee.value=0;lim.ratio.value=20;lim.attack.value=0.001;lim.release.value=0.1;
-  const soft=ctx.createWaveShaper(), curve=new Float32Array(2048);
-  for(let i=0;i<curve.length;i++){const x=i/(curve.length-1)*2-1;curve[i]=Math.tanh(1.5*x)/Math.tanh(1.5)*0.97}
-  soft.curve=curve;
-  master.connect(lim).connect(soft).connect(ctx.destination);
+  let master=null, noteDest, clickDest;
+  if(out){noteDest=out.notes;clickDest=out.click}
+  else{master=ctx.createGain();master.gain.value=(+($("pvol")?$("pvol").value:100))/100;
+    master.connect(outChain(ctx));noteDest=clickDest=master}
   for(let i=0;i<play.length;i++){
     const [st,du,midi,cont]=play[i];times.push(t0+st*step);
     if(midi<0||cont)continue;
     if(!(ctx instanceof OfflineAudioContext)&&t0+st*step<ctx.currentTime-0.01)continue;   // 已經過去的音不排
     let total=du;for(let j=i+1;j<play.length&&play[j][3]===1;j++)total+=play[j][1];   // 連結線：合成一個長音
-    nodes.push(playNote(ctx,master,t0+st*step,midi,total*step));
+    nodes.push(playNote(ctx,noteDest,t0+st*step,midi,total*step));
   }
   if(withClick){
     const last=play.length?play[play.length-1][0]+play[play.length-1][1]:0, perBeat=sc.sub/4;
     for(let q=0;q<last;q+=perBeat){
       const src=ctx.createBufferSource();src.buffer=nb;const bp=ctx.createBiquadFilter();bp.type="bandpass";
       bp.frequency.value=(q/perBeat)%sc.beats===0?3800:2600;const g=ctx.createGain();g.gain.value=0.8;
-      src.connect(bp).connect(g).connect(master);src.start(t0+q*step);nodes.push(src);
+      src.connect(bp).connect(g).connect(clickDest);src.start(t0+q*step);nodes.push(src);
     }
   }
   return {times,nodes,master,end:t0+(play.length?(play[play.length-1][0]+play[play.length-1][1])*step:0)+0.3};
@@ -1003,8 +1018,27 @@ $("recdel").addEventListener("click",async()=>{
 $("recref").addEventListener("click",()=>loadRecs());
 loadRecs();
 
-// ---- 回放錄音：原始錄音／樂譜合成可以分開開關；畫面照當時的快照重現 ----
+// ---- 回放錄音：原始錄音／樂譜合成／節拍器聲各自的音量（播放中可以調）；畫面照當時的快照重現 ----
 let replay=null;
+function mixVol(k){                     // 0～3：勾選框關掉就是 0
+  if(k==="a"&&!$("rpaudio").checked)return 0;
+  if(k==="s"&&(!$("rpscore").checked||$("rpscore").disabled))return 0;
+  return +$("rv"+k).value/100;
+}
+function mixGraph(ctx){                 // 三軌 → 各自的音量 → 同一個限幅器 → 喇叭／輸出檔
+  const bus=outChain(ctx), g={};
+  for(const k of ["a","s","c"]){g[k]=ctx.createGain();g[k].gain.value=mixVol(k);g[k].connect(bus)}
+  return g;
+}
+function syncMix(){
+  for(const k of ["a","s","c"])$("rv"+k+"v").textContent=$("rv"+k).value+"%";
+  if(replay&&ac)for(const k of ["a","s","c"])replay.g[k].gain.setTargetAtTime(mixVol(k),ac.currentTime,0.03);
+  try{localStorage.setItem("replayMix",JSON.stringify({a:$("rva").value,s:$("rvs").value,c:$("rvc").value}))}catch(e){}
+}
+try{const v=JSON.parse(localStorage.getItem("replayMix")||"null");if(v)for(const k of ["a","s","c"])if(v[k]!=null)$("rv"+k).value=v[k]}catch(e){}
+document.querySelectorAll(".rv").forEach(e=>e.addEventListener("input",syncMix));
+$("rpaudio").addEventListener("change",syncMix);$("rpscore").addEventListener("change",syncMix);
+syncMix();
 async function startReplay(){
   const id=$("recsel").value;if(!id){toast("請先選一筆錄音");return}
   if(playing)stopPlay(true);
@@ -1012,14 +1046,12 @@ async function startReplay(){
   const ses=await (await fetch(`/recordings/${id}/session.json`)).json();
   ac=ac||new (window.AudioContext||window.webkitAudioContext)();await ac.resume();nb=nb||noiseBuf();
   const useAudio=$("rpaudio").checked, useScore=$("rpscore").checked&&!!ses.score;
-  const nodes=[];let audioBuf=null;
-  if(useAudio){
-    const ab=await (await fetch(`/recordings/${id}/audio.wav`)).arrayBuffer();
-    audioBuf=await ac.decodeAudioData(ab);
-  }
-  const t0=ac.currentTime+0.3;
-  let master=ac.createGain();master.gain.value=$("pvol").value/100;master.connect(ac.destination);
-  if(audioBuf){const src=ac.createBufferSource();src.buffer=audioBuf;src.connect(master);src.start(t0);nodes.push(src)}
+  const nodes=[];
+  // 原聲和樂譜都排進去（關掉的音量是 0），播放中勾選或拉音量都能即時生效
+  const ab=await (await fetch(`/recordings/${id}/audio.wav`)).arrayBuffer();
+  const audioBuf=await ac.decodeAudioData(ab);
+  const t0=ac.currentTime+0.3, g=mixGraph(ac);
+  {const src=ac.createBufferSource();src.buffer=audioBuf;src.connect(g.a);src.start(t0);nodes.push(src)}
   let times=null, els=[];
   if(ses.score){
     lastAbc=ses.score.abc;                            // 換成這筆錄音的譜
@@ -1029,9 +1061,9 @@ async function startReplay(){
     const step=60/ses.score.bpm*4/ses.score.sub;
     times=ses.score.play.map(p=>t0+ses.score.offset+p[0]*step);
     $("scoreinfo").textContent=`（回放錄音「${ses.name}」的譜：${ses.score.bpm} BPM，最小 ${ses.score.sub} 分音符）`;
-    if(useScore){const r=schedulePlayback(ac,ses.score,t0+ses.score.offset,1,$("pclick").checked);nodes.push(...r.nodes)}
+    const r=schedulePlayback(ac,ses.score,t0+ses.score.offset,1,true,{notes:g.s,click:g.c});nodes.push(...r.nodes);
   }
-  replay={ses,t0,nodes,si:0,tab:null,els,times,mi:-1,end:t0+ses.duration+0.3};
+  replay={ses,t0,nodes,g,si:0,tab:null,els,times,mi:-1,end:t0+ses.duration+0.3};
   $("diag").textContent="診斷：（回放錄音中，畫面是當時錄下來的）";
   $("rpgo").textContent="■ 停止回放";$("rpgo").classList.add("on");
   $("rpstat").textContent=`回放「${ses.name}」：`+[useAudio?"原始錄音":null,useScore?"樂譜合成":null].filter(Boolean).join("＋")+(useAudio||useScore?"":"只有畫面");
@@ -1062,6 +1094,44 @@ function replayLoop(){
   requestAnimationFrame(replayLoop);
 }
 $("rpgo").addEventListener("click",()=>replay?stopReplay(true):startReplay());
+function wavBlob(buf){                  // 單聲道 16-bit PCM WAV
+  const x=buf.getChannelData(0), n=x.length, sr=buf.sampleRate, dv=new DataView(new ArrayBuffer(44+n*2));
+  const w=(o,t)=>{for(let i=0;i<t.length;i++)dv.setUint8(o+i,t.charCodeAt(i))};
+  w(0,"RIFF");dv.setUint32(4,36+n*2,true);w(8,"WAVE");w(12,"fmt ");dv.setUint32(16,16,true);dv.setUint16(20,1,true);
+  dv.setUint16(22,1,true);dv.setUint32(24,sr,true);dv.setUint32(28,sr*2,true);dv.setUint16(32,2,true);dv.setUint16(34,16,true);
+  w(36,"data");dv.setUint32(40,n*2,true);
+  for(let i=0;i<n;i++)dv.setInt16(44+2*i,Math.round(Math.max(-1,Math.min(1,x[i]))*32767),true);
+  return new Blob([dv],{type:"audio/wav"});
+}
+let exporting=false;
+async function exportMix(){
+  const id=$("recsel").value;if(!id){toast("請先選一筆錄音");return}
+  if(exporting)return;
+  const va=mixVol("a"), vs=mixVol("s"), vc=mixVol("c");
+  const ses=await (await fetch(`/recordings/${id}/session.json`)).json();
+  const hasScore=!!ses.score;
+  if(va===0&&(!hasScore||(vs===0&&vc===0))){toast("原聲和樂譜的音量都是 0（或沒勾），沒有聲音可以輸出");return}
+  exporting=true;$("rpexp").disabled=true;$("rpexp").textContent="輸出中…";
+  try{
+    const sr=44100, oc=new OfflineAudioContext(1,Math.ceil((ses.duration+0.5)*sr),sr);
+    nb=nb||(ac=ac||new (window.AudioContext||window.webkitAudioContext)(),noiseBuf());
+    const g=mixGraph(oc);                 // 跟回放同一套音量和限幅器 → 聽到的就是輸出的
+    if(va>0){
+      const ab=await (await fetch(`/recordings/${id}/audio.wav`)).arrayBuffer();
+      const src=oc.createBufferSource();src.buffer=await oc.decodeAudioData(ab);src.connect(g.a);src.start(0);
+    }
+    if(hasScore&&(vs>0||vc>0))schedulePlayback(oc,ses.score,ses.score.offset,1,vc>0,{notes:g.s,click:g.c});
+    const out=await oc.startRendering();
+    const pct=v=>Math.round(v*100);
+    const base=(ses.name||id).replace(/[^\p{L}\p{N} ._-]/gu,"_");
+    const fname=`${base}_原聲${pct(va)}_樂譜${hasScore?pct(vs):0}_節拍器${hasScore?pct(vc):0}.wav`;
+    const a=document.createElement("a");a.href=URL.createObjectURL(wavBlob(out));a.download=fname;
+    document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+    $("rpstat").textContent=`已輸出「${fname}」（${ses.duration.toFixed(1)} 秒，在瀏覽器的下載資料夾）`;
+  }catch(e){console.error(e);toast("輸出失敗："+e.message)}
+  finally{exporting=false;$("rpexp").disabled=false;$("rpexp").textContent="⬇ 照這個設定輸出 WAV"}
+}
+$("rpexp").addEventListener("click",exportMix);
 $("pvol").addEventListener("input",()=>{             // 播放中也可以直接調
   const v=+$("pvol").value;$("pvolv").textContent=v+"%";
   if(playing&&ac)playing.master.gain.setTargetAtTime(v/100,ac.currentTime,0.03);
