@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import time
 import wave
 
@@ -123,6 +124,18 @@ class Recorder:
         p = os.path.join(self.root, rid, fname)
         return p if os.path.isfile(p) else None
 
+    def delete(self, rid: str) -> bool:
+        """刪除一筆錄音（整個資料夾）；只允許 recordings/ 底下合法的 id，正在錄的那筆不能刪"""
+        if not ID_RE.match(rid or ""):
+            return False
+        if self.cur is not None and self.cur["id"] == rid:
+            return False
+        d = os.path.join(self.root, rid)
+        if not os.path.isdir(d) or os.path.dirname(os.path.abspath(d)) != os.path.abspath(self.root):
+            return False
+        shutil.rmtree(d)
+        return True
+
     def save_svg(self, rid: str, svg: str) -> bool:
         if not ID_RE.match(rid or "") or not os.path.isdir(os.path.join(self.root, rid)):
             return False
@@ -161,6 +174,14 @@ def selftest():
         ("擋掉不合法的路徑", r.path("../../etc", "audio.wav") is None and r.path(rid, "x.py") is None),
         ("score.abc 有寫出", r.path(rid, "score.abc") is not None),
     ]
+    rid2 = r.start(20.0, "正在錄")
+    checks += [
+        ("正在錄的那筆不能刪", not r.delete(rid2)),
+        ("不合法的 id 不能刪", not r.delete("..") and not r.delete("../" + rid)),
+        ("刪除後清單裡就沒有了", r.delete(rid) and rid not in [m["id"] for m in r.list()]
+         and not os.path.exists(os.path.join(root, rid))),
+    ]
+    r.stop()
     for t, ok in checks:
         print(f"{'✓' if ok else '✗'} {t}")
     ok_all = all(ok for _, ok in checks)

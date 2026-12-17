@@ -132,7 +132,7 @@ def _feed(blocks):
     qz = Quantizer()             # 節拍器開著時，把音對齊格子寫成譜
     cal = LatencyCalibrator(T.SR)   # 延遲校正：節拍器打 8 下，量麥克風收到的時間差
     cal_id = 0                   # 每次量完 +1（網頁靠這個知道有新結果）
-    rec_saved = {"meta": None, "ver": 0}   # 最近一次儲存的錄音（網頁靠 ver 知道要重新整理清單）
+    rec_saved = {"meta": None, "ver": 0, "stop_at": None}   # 最近一次儲存的錄音（網頁靠 ver 知道要重新整理清單）
     calib_done = False           # 前幾個音彈完後自動校正一次延遲
     block_wall = time.monotonic()   # 上一個音訊區塊處理完的時間（換算網頁指令的時間點用）
     frame_no, anchor_last = 0, 0 # 食指鎖定：最後一次「在鎖定的把位彈音」或點擊的幀
@@ -165,6 +165,8 @@ def _feed(blocks):
         """節拍器指令：開始（網頁送來的時間換算成音訊時間）、停止、校正、清除譜"""
         nonlocal calib_done
         act = cmd["metro"]
+        if act == "start" and isinstance(cmd.get("params"), dict):   # 錄製時一起開：參數放在 params
+            cmd = dict(cmd["params"], recv=cmd["recv"])
         if act in ("start", "start_rel"):
             bpm, sub, beats = float(cmd["bpm"]), int(cmd["sub"]), int(cmd.get("beats", 4))
             now_audio = det.n * T.HOP / T.SR
@@ -208,12 +210,12 @@ def _feed(blocks):
         nonlocal history, anchor_last
         while not CMDS.empty():
             cmd = CMDS.get_nowait()
-            if cmd.get("metro"):
-                cmd["reply"] = handle_metro(cmd)
+            if cmd.get("rec"):                       # 先看 rec：「錄製＋節拍器」的指令兩個欄位都有
+                cmd["reply"] = handle_rec(cmd)
                 cmd["event"].set()
                 continue
-            if cmd.get("rec"):
-                cmd["reply"] = handle_rec(cmd)
+            if cmd.get("metro"):
+                cmd["reply"] = handle_metro(cmd)
                 cmd["event"].set()
                 continue
             if cmd.get("clear"):
@@ -272,28 +274,62 @@ def _feed(blocks):
             d["why"] = "保留顯示上一個音"
         return d
 
+    def save_recording():
+        sc = score_info() if qz.notes else None
+        meta = REC.stop(sc, qz.t0 if sc else None)
+        rec_saved["meta"], rec_saved["ver"] = meta, rec_saved["ver"] + 1
+        rec_saved["stop_at"] = None
+        extra = "、含樂譜" if meta["has_score"] else ""
+        msg = f"已儲存「{meta['name']}」（{meta['duration']:.1f} 秒、{meta['notes']} 個音{extra}）"
+        if DEBUG:
+            print(f"{'':9}[錄製] {msg}")
+        return msg
+
     def handle_rec(cmd):
-        """錄製指令：開始、停止並儲存"""
+        """錄製指令：開始（可同時開節拍器＋預備拍）、停止（可錄到小節結束）、刪除"""
         act = cmd["rec"]
         now_audio = det.n * T.HOP / T.SR
         if act == "start":
             if REC.active:
                 return "已經在錄了"
+            msg = "開始錄製（聲音＋畫面＋樂譜）"
+            if isinstance(cmd.get("metro"), dict):
+                # 和節拍器用同一個時間基準：錄音從預備拍第一聲之前就開始，前面一定有完整的預備小節
+                p = cmd["metro"]
+                handle_metro({"metro": "start", "params": p, "recv": cmd["recv"]})
+                bars = int(p.get("countin", 1))
+                msg = f"開始錄製：先 {bars} 小節預備拍，第 {bars + 1} 小節開始彈"
             REC.start(now_audio, str(cmd.get("name", "")))
-            return "開始錄製（聲音＋畫面＋樂譜）"
+            rec_saved["stop_at"] = None
+            return msg
         if act == "stop":
             if not REC.active:
                 return "現在沒有在錄"
-            sc = score_info() if qz.notes else None
-            meta = REC.stop(sc, qz.t0 if sc else None)
-            rec_saved["meta"], rec_saved["ver"] = meta, rec_saved["ver"] + 1
-            extra = "、含樂譜" if meta["has_score"] else ""
-            return f"已儲存「{meta['name']}」（{meta['duration']:.1f} 秒、{meta['notes']} 個音{extra}）"
+            if cmd.get("align") and qz.running:
+                # 錄到這一小節結束才存（多 0.3 秒讓最後一拍的聲音收完整）
+                bar = qz.step * qz.per_bar
+                k = int(np.ceil((now_audio - qz.t0) / bar - 1e-6))
+                stop_at = qz.t0 + max(k, 1) * bar + 0.3
+                if stop_at - now_audio > 0.35:
+                    rec_saved["stop_at"] = stop_at
+                    return f"會錄到這一小節結束（再 {stop_at - now_audio:.1f} 秒）才存檔"
+            return save_recording()
+        if act == "delete":
+            rid = str(cmd.get("id", ""))
+            name = next((m["name"] for m in REC.list() if m["id"] == rid), rid)
+            if REC.delete(rid):
+                rec_saved["ver"] += 1
+                rec_saved["meta"] = None
+                return f"已刪除「{name}」"
+            return "刪不掉：可能正在錄這一筆，或檔案已經不在了"
         return "?"
 
     def rec_info():
-        return {"on": REC.active, "secs": round(REC.elapsed(det.n * T.HOP / T.SR), 1),
-                "saved": rec_saved["meta"], "ver": rec_saved["ver"]}
+        now = det.n * T.HOP / T.SR
+        left = None if rec_saved["stop_at"] is None else max(0.0, rec_saved["stop_at"] - now)
+        return {"on": REC.active, "secs": round(REC.elapsed(now), 1),
+                "saved": rec_saved["meta"], "ver": rec_saved["ver"],
+                "stopping": None if left is None else round(left, 1)}
 
     def calib_info():
         return {"active": cal.active, "id": cal_id, "result": cal.result}
@@ -317,6 +353,8 @@ def _feed(blocks):
                 print(f"{t_now:7.2f}s [解除] 食指鎖定（{int(ANCHOR_SEC)} 秒沒在那個把位彈）")
         fr = det.push(block)
         REC.write(block)
+        if REC.active and rec_saved["stop_at"] is not None and det.n * T.HOP / T.SR >= rec_saved["stop_at"]:
+            save_recording()                             # 錄到小節結束了 → 存檔
         block_wall = time.monotonic()
         diag = make_diag(fr)
         if cal.push(block, det.n * T.HOP / T.SR) is not None:      # 延遲校正量完了
@@ -566,6 +604,7 @@ svg{width:100%;height:auto;display:block}
   <button id="mgo" class="go">▶ 開始節拍器</button>
   <label>速度 <input id="bpm" type="number" min="40" max="220" value="80"> BPM</label>
   <label>最小單位 <select id="sub"><option value="4">4 分音符</option><option value="8" selected>8 分音符</option><option value="16">16 分音符</option></select></label>
+  <label>預備拍 <select id="countin"><option value="1" selected>1 小節</option><option value="2">2 小節</option></select></label>
   <label>拍號 <select id="beats"><option value="4" selected>4/4</option><option value="3">3/4</option><option value="2">2/4</option></select></label>
   <label><input id="subtick" type="checkbox"> 細分拍也響</label>
   <label>音量 <input id="mvol" type="range" min="0" max="100" value="60" style="width:80px"></label>
@@ -581,14 +620,18 @@ svg{width:100%;height:auto;display:block}
   <div class="row2">
     <button id="recgo" class="recbtn">● 開始錄製</button>
     <label>名稱 <input id="recname" type="text" placeholder="（可不填，預設用時間）"></label>
-    <span id="recstat" style="color:var(--mute)">錄製會存下：麥克風的原始聲音、畫面（音名、指板、TAB）、樂譜（有開節拍器時）</span>
+    <label><input id="recmetro" type="checkbox" checked> 錄製時開節拍器（含預備拍）</label>
+    <label><input id="recalign" type="checkbox" checked> 停止時錄到小節結束</label>
   </div>
+  <div class="row2"><span id="recstat" style="color:var(--mute);font-size:13px">錄製會存下：麥克風的原始聲音、畫面（音名、指板、TAB）、樂譜（有開節拍器時）。
+  開節拍器時，錄音從預備拍第一聲之前就開始，前面一定有完整的預備小節。</span></div>
   <div class="row2">
     <label>錄音紀錄 <select id="recsel"><option value="">（還沒有錄音）</option></select></label>
     <button id="recref" class="btn">重新整理</button>
     <label><input id="rpaudio" type="checkbox" checked> 原始錄音</label>
     <label><input id="rpscore" type="checkbox" checked> 樂譜合成</label>
     <button id="rpgo" class="go">▶ 回放錄音</button>
+    <button id="recdel" class="btn" style="border-color:#c0392b;color:#c0392b">刪除</button>
     <span id="rpstat" style="color:var(--mute);font-size:13px"></span>
     <span id="reclinks"></span>
   </div>
@@ -733,28 +776,31 @@ function click(t,kind){             // kind: 0=小節第一拍 1=一般拍 2=細
   src.connect(bp).connect(g).connect(ac.destination);src.start(t);
 }
 function buildDots(n){const d=$("dots");d.innerHTML="";for(let i=0;i<n;i++)d.appendChild(document.createElement("span"))}
-function flash(beat,isCount){
+function flash(beat,isCount,bar,bars){
   const ds=$("dots").children;for(let i=0;i<ds.length;i++)ds[i].className="";
   const el=ds[beat];if(el)el.className="lit"+(beat===0?" acc":"");
-  if(isCount!==undefined)$("mstat").textContent=isCount?`預備拍 ${beat+1}…`:"彈奏中，跟著拍子彈";
+  if(isCount!==undefined)$("mstat").textContent=isCount?`預備拍${bars>1?` 第 ${bar+1}/${bars} 小節`:""} ${beat+1}…`:"彈奏中，跟著拍子彈";
 }
 function scheduler(){
   const {bpm,sub,beats}=mParams, ticksPerBeat=Math.max(1,sub/4), dt=60/bpm/ticksPerBeat;
   while(nextT<ac.currentTime+0.12){
     const inBeat=tick%ticksPerBeat, beat=Math.floor(tick/ticksPerBeat)%beats, isBeat=inBeat===0;
-    const counting=tick<ticksPerBeat*beats;
+    const bars=mParams.countin||1, counting=tick<ticksPerBeat*beats*bars, bar=Math.floor(tick/(ticksPerBeat*beats));
     if(isBeat)click(nextT,beat===0?0:1);else if($("subtick").checked)click(nextT,2);
-    if(isBeat){const b=beat,c=counting,w=(nextT-ac.currentTime)*1000;setTimeout(()=>flash(b,c),Math.max(0,w))}
+    if(isBeat){const b=beat,c=counting,br=bar,w=(nextT-ac.currentTime)*1000;setTimeout(()=>flash(b,c,br,bars),Math.max(0,w))}
     nextT+=dt;tick++;
   }
 }
-async function startMetro(){
+async function startMetro(recName){
+  // recName 有值＝錄製時一起開：用同一個指令讓 Python 同時開始錄音和節拍器（時間基準一致）
   ac=ac||new (window.AudioContext||window.webkitAudioContext)();await ac.resume();nb=nb||noiseBuf();
-  mParams={bpm:+$("bpm").value||80,sub:+$("sub").value,beats:+$("beats").value};
+  mParams={bpm:+$("bpm").value||80,sub:+$("sub").value,beats:+$("beats").value,countin:+$("countin").value||1};
   buildDots(mParams.beats);
   const lead=0.2;nextT=ac.currentTime+lead;tick=0;
-  await post({metro:"start",bpm:mParams.bpm,sub:mParams.sub,beats:mParams.beats,lead_ms:lead*1000,
-              latency_ms:+$("lat").value||0,countin:1});
+  const p={bpm:mParams.bpm,sub:mParams.sub,beats:mParams.beats,lead_ms:lead*1000,
+           latency_ms:+$("lat").value||0,countin:mParams.countin};
+  if(recName!==undefined)await post({rec:"start",name:recName,metro:p});
+  else await post(Object.assign({metro:"start"},p));
   timer=setInterval(scheduler,25);scheduler();mOn=true;
   $("mgo").textContent="■ 停止";$("mgo").classList.add("on");
 }
@@ -801,7 +847,8 @@ $("calgo").addEventListener("click",startCalib);
 try{const v=localStorage.getItem("releaseMode");if(v){$("relmode").value=v}}catch(e){}
 $("relmode").addEventListener("change",()=>{try{localStorage.setItem("releaseMode",$("relmode").value)}catch(e){};
   post({metro:"release_mode",value:$("relmode").value})});
-setTimeout(()=>post({metro:"release_mode",value:$("relmode").value}),500);   // 打開網頁時同步一次
+setTimeout(()=>fetch("/pin",{method:"POST",headers:{"Content-Type":"application/json"},   // 打開網頁時同步一次（不跳提示）
+  body:JSON.stringify({metro:"release_mode",value:$("relmode").value})}),500);
 $("clearScore").addEventListener("click",()=>post({metro:"clear"}));
 buildDots(4);
 
@@ -893,24 +940,32 @@ $("pgo").addEventListener("click",()=>playing?stopPlay(true):startPlay());
 
 // ---- 錄製（Python 端存聲音＋畫面＋樂譜）----
 let recOn=false, recVer=null;
-$("recgo").addEventListener("click",()=>post(recOn?{rec:"stop"}:{rec:"start",name:$("recname").value}));
+let recMetro=false;                     // 這次的節拍器是錄製時一起開的（存檔後自動停）
+$("recgo").addEventListener("click",async()=>{
+  if(recOn){await post({rec:"stop",align:$("recalign").checked});return}
+  if($("recmetro").checked){
+    if(mOn){clearInterval(timer);mOn=false}            // 節拍器已經在跑 → 重新開始，讓預備拍和錄音對齊
+    recMetro=true;await startMetro($("recname").value);
+  }else{recMetro=false;await post({rec:"start",name:$("recname").value})}
+});
 function fmtTime(s){s=Math.max(0,Math.round(s));return String(Math.floor(s/60)).padStart(2,"0")+":"+String(s%60).padStart(2,"0")}
 async function onRec(r){
   if(!r)return;
   recOn=r.on;
-  $("recgo").textContent=r.on?`■ 停止並儲存（${fmtTime(r.secs)}）`:"● 開始錄製";
+  $("recgo").textContent=!r.on?"● 開始錄製":(r.stopping!=null?`錄到小節結束…（${r.stopping.toFixed(1)} 秒）`:`■ 停止並儲存（${fmtTime(r.secs)}）`);
   $("recgo").classList.toggle("on",r.on);
   if(recVer===null){recVer=r.ver;return}
-  if(r.ver!==recVer){                                   // 剛存好一筆
+  if(r.ver!==recVer){                                   // 剛存好（或刪除）一筆
     recVer=r.ver;
     const m=r.saved;
+    if(m&&recMetro&&mOn){recMetro=false;await stopMetro()}   // 錄製時一起開的節拍器，存檔後自動停
     if(m&&m.has_score){                                 // 把目前畫好的五線譜存成 SVG
       const svg=document.querySelector("#score svg");
       if(svg)await fetch("/pin",{method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({rec:"svg",id:m.id,svg:svg.outerHTML})});
     }
     await loadRecs(m?m.id:null);
-    $("recstat").textContent=m?`已儲存「${m.name}」：${m.duration.toFixed(1)} 秒、${m.notes} 個音${m.has_score?"、含樂譜":""}（在 recordings/${m.id}）`:"";
+    if(m)$("recstat").textContent=`已儲存「${m.name}」：${m.duration.toFixed(1)} 秒、${m.notes} 個音${m.has_score?"、含樂譜":""}（在 recordings/${m.id}）`;
   }
 }
 let recList=[];
@@ -929,7 +984,22 @@ function showRecLinks(){
   $("reclinks").innerHTML=m?`下載：<a href="/recordings/${m.id}/audio.wav" download="${m.id}.wav">聲音 WAV</a>`
     +(m.has_score?` · <a href="/recordings/${m.id}/score.abc" download="${m.id}.abc">樂譜 ABC</a> · <a href="/recordings/${m.id}/score.svg" download="${m.id}.svg">樂譜圖 SVG</a>`:""):"";
 }
-$("recsel").addEventListener("change",showRecLinks);
+$("recsel").addEventListener("change",()=>{showRecLinks();resetDel()});
+// ---- 刪除：按一次變成「確定刪除？」，3 秒內再按一次才真的刪 ----
+let delArmed=null;
+function resetDel(){clearTimeout(delArmed);delArmed=null;$("recdel").textContent="刪除"}
+$("recdel").addEventListener("click",async()=>{
+  const id=$("recsel").value;if(!id){toast("請先選一筆錄音");return}
+  if(replay)stopReplay(true);
+  if(!delArmed){
+    const m=recList.find(x=>x.id===id);
+    $("recdel").textContent=`確定刪除「${m?m.name:id}」？`;
+    delArmed=setTimeout(resetDel,3000);return;
+  }
+  resetDel();
+  await post({rec:"delete",id});
+  await loadRecs();
+});
 $("recref").addEventListener("click",()=>loadRecs());
 loadRecs();
 
