@@ -17,3 +17,4 @@ recordings/
 unoq_test_report.txt
 mic_test.wav
 final/board/runner.conf
+unoq_deploy_log.txt

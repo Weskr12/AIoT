@@ -29,7 +29,7 @@ else
   else
     arecord -l | grep '^card'
     echo "      用 $DEV 錄 4 秒：現在撥幾下空弦！"
-    if arecord -q -D "$DEV" -f S16_LE -r 44100 -c 1 -d 4 mic_test.wav; then MICWAV=mic_test.wav
+    if timeout 10 arecord -q -D "$DEV" -f S16_LE -r 44100 -c 1 -d 4 mic_test.wav; then MICWAV=mic_test.wav
     else echo "      錄音失敗（裝置被占用？可以用 MIC=plughw:卡,裝置 sh board/setup.sh 指定）"; fi
   fi
 fi

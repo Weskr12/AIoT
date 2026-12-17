@@ -401,6 +401,21 @@ MIC=plughw:1,0 PORT=8080 sh board/run.sh --release normal   # 指定麥克風、
 在雲端 x86 上模擬板子（假的 `arecord`／`docker` 送出示範旋律）：兩種 Python 路線、`--alsa`／`--stdin`／自動改用 arecord 都測過，
 14/14 通過；每塊處理中位數 0.7 ms、99% 2.2 ms（即時的 58 倍）。
 
+**實機測試（2026-12-17，UNO Q `wesley`，192.168.0.7）**：板子本身的 python3 沒有 numpy，自動改用 App Lab 的
+`python-apps-base:0.13.2` 映像檔（Python 3.13.18、numpy 2.5.4、4 核 Cortex-A53）。
+
+| 項目 | 結果 |
+|---|---|
+| 8 個模組自我測試 | 全部通過（knockfilter 最久，53 秒） |
+| 處理速度 | 17.2 秒的聲音 4.0 秒處理完（即時的 4.3 倍）；每 46 ms 的區塊中位數 9.8 ms、99% 24.4 ms、最慢 31 ms |
+| 網頁伺服器（板子上） | 網頁、五線譜程式庫、錄音清單、即時串流（每秒 21 次）全部正常 |
+| 從電腦經 Wi-Fi 連板子 | 網頁 0.13 秒、abcjs 0.07 秒載入；6 秒收到 128 次即時更新；遠端開始／停止錄製、存檔正常 |
+| 麥克風 | 板子沒有接 USB 麥克風：card 0 是板子內建的 Imola 音效晶片（沒有麥克風，自動略過），card 1 是 UAC2 Gadget（電腦經 USB 把聲音送進板子，電腦沒在送時錄不到） |
+
+**免密碼部署**：板子已經設定好 SSH 金鑰登入（也可以用 USB 的 adb），雙擊 `deploy_unoq_auto.bat` 就會上傳、跑完整測試、
+在背景用示範旋律啟動，全部過程記在 `unoq_deploy_log.txt`。用麥克風啟動：`deploy_unoq_auto.bat arduino@192.168.0.7 mic`；
+停止：在板子上 `sh ~/guitar/board/run.sh stop`。
+
 ### 靈敏度參數
 
 筆電內建麥克風收音比較小，預設值已經放寬；如果還是常常顯示「等待撥弦」，可以再調：
@@ -450,7 +465,8 @@ UNO Q 本身沒有麥克風，需要透過有外接供電的 USB-C hub 接 USB �
 |---|---|
 | `tuner.py` | 調音器本體（YIN、調音邏輯、即時 / WAV / 自我測試三種模式） |
 | `run_tuner.bat` | Windows 一鍵執行調音器 |
-| `deploy_unoq.bat` | Windows 一鍵上傳到 UNO Q、在板子上跑完整測試、啟動 |
+| `deploy_unoq.bat` | Windows 一鍵上傳到 UNO Q、在板子上跑完整測試、啟動（會問密碼） |
+| `deploy_unoq_auto.bat` | 同上，用 SSH 金鑰免密碼、不用操作，結果寫在 `unoq_deploy_log.txt`，在背景啟動 |
 | `board/setup.sh`、`board/run.sh`、`board/common.sh` | UNO Q 上的環境檢查＋測試、啟動腳本 |
 | `unoq_test.py` | 完整測試（自我測試、處理速度、網頁伺服器、麥克風），報告存成 `unoq_test_report.txt` |
 | `fretboard.py` | 指板即時顯示（網頁伺服器＋SVG 指板＋TAB） |

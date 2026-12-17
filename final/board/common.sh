@@ -3,15 +3,19 @@ IMAGE="${IMAGE:-ghcr.io/arduino/app-bricks/python-apps-base:0.13.2}"   # App Lab
 
 py() {   # 用選好的 Python 執行（板子本身的 python3，或 App Lab 的 Docker 映像檔）
   if [ "${RUNNER:-host}" = docker ]; then
-    docker run --rm -i --init --network host -u "$(id -u):$(id -g)" -e HOME=/tmp \
+    docker run --rm -i --init --network host ${DOCKER_NAME:+--name $DOCKER_NAME} -u "$(id -u):$(id -g)" -e HOME=/tmp \
       -v "$PWD":/app -w /app --entrypoint python3 "$IMAGE" -u "$@"
   else
     python3 -u "$@"
   fi
 }
 
-mic_device() {   # 第一個能錄音的裝置 → plughw:卡,裝置（自動轉取樣率／聲道）
-  arecord -l 2>/dev/null | sed -n 's/^card \([0-9]*\):.*device \([0-9]*\):.*/plughw:\1,\2/p' | head -1
+mic_device() {   # 找錄音裝置 → plughw:卡,裝置（plughw 自動轉取樣率／聲道）
+  # 優先 USB 麥克風；其次 UAC2 Gadget（電腦把聲音經 USB 送進板子）；板子內建的 Imola 音效晶片沒有麥克風，不用
+  list=$(arecord -l 2>/dev/null | grep '^card' | grep -vi 'imola')
+  line=$(echo "$list" | grep -vi 'gadget' | head -1)
+  [ -z "$line" ] && line=$(echo "$list" | head -1)
+  echo "$line" | sed -n 's/^card \([0-9]*\):.*device \([0-9]*\):.*/plughw:\1,\2/p'
 }
 
 board_ip() {   # Wi-Fi 的 IP；沒有 wlan0 就用第一個非 Docker 的 IP
