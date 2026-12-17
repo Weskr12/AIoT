@@ -27,6 +27,7 @@ import tuner as T
 from detector import NoteDetector
 from rhythm import Quantizer
 from calib import LatencyCalibrator
+from recorder import Recorder
 from knockfilter import knock
 from position import HandTracker, candidates
 
@@ -34,6 +35,7 @@ from position import HandTracker, candidates
 LOCK = threading.Lock()
 STATE: dict = {"state": None, "rms": 0.0}
 SEQ = [0]
+REC = Recorder(os.path.join(os.path.dirname(os.path.abspath(__file__)), "recordings"), T.SR)   # 錄製（聲音＋畫面＋樂譜）
 CMDS: "queue.Queue[dict]" = queue.Queue()   # 網頁送來的滑鼠指令，交給聽音執行緒處理（避免兩個執行緒同時改 tracker）
 
 
@@ -57,7 +59,7 @@ def midi_name(m):
 
 
 def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, history=(),
-            start_hand=None, gate=None, knocks=0, anchor=None, score=None, diag=None, calib=None):
+            start_hand=None, gate=None, knocks=0, anchor=None, score=None, diag=None, calib=None, rec=None):
     with LOCK:
         STATE.clear()
         STATE["state"] = state
@@ -70,6 +72,8 @@ def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, histor
             STATE["diag"] = diag
         if calib is not None:
             STATE["calib"] = calib
+        if rec is not None:
+            STATE["rec"] = rec
         if anchor and anchor[0]:
             STATE["anchor"], STATE["anchor_left"] = anchor[0], int(anchor[1])
         if gate is not None and gate.ignored:
@@ -128,6 +132,7 @@ def _feed(blocks):
     qz = Quantizer()             # 節拍器開著時，把音對齊格子寫成譜
     cal = LatencyCalibrator(T.SR)   # 延遲校正：節拍器打 8 下，量麥克風收到的時間差
     cal_id = 0                   # 每次量完 +1（網頁靠這個知道有新結果）
+    rec_saved = {"meta": None, "ver": 0}   # 最近一次儲存的錄音（網頁靠 ver 知道要重新整理清單）
     calib_done = False           # 前幾個音彈完後自動校正一次延遲
     block_wall = time.monotonic()   # 上一個音訊區塊處理完的時間（換算網頁指令的時間點用）
     frame_no, anchor_last = 0, 0 # 食指鎖定：最後一次「在鎖定的把位彈音」或點擊的幀
@@ -207,6 +212,10 @@ def _feed(blocks):
                 cmd["reply"] = handle_metro(cmd)
                 cmd["event"].set()
                 continue
+            if cmd.get("rec"):
+                cmd["reply"] = handle_rec(cmd)
+                cmd["event"].set()
+                continue
             if cmd.get("clear"):
                 tracker.set_anchor(None)
                 cmd["reply"] = "已解除食指鎖定"
@@ -263,15 +272,42 @@ def _feed(blocks):
             d["why"] = "保留顯示上一個音"
         return d
 
+    def handle_rec(cmd):
+        """錄製指令：開始、停止並儲存"""
+        act = cmd["rec"]
+        now_audio = det.n * T.HOP / T.SR
+        if act == "start":
+            if REC.active:
+                return "已經在錄了"
+            REC.start(now_audio, str(cmd.get("name", "")))
+            return "開始錄製（聲音＋畫面＋樂譜）"
+        if act == "stop":
+            if not REC.active:
+                return "現在沒有在錄"
+            sc = score_info() if qz.notes else None
+            meta = REC.stop(sc, qz.t0 if sc else None)
+            rec_saved["meta"], rec_saved["ver"] = meta, rec_saved["ver"] + 1
+            extra = "、含樂譜" if meta["has_score"] else ""
+            return f"已儲存「{meta['name']}」（{meta['duration']:.1f} 秒、{meta['notes']} 個音{extra}）"
+        return "?"
+
+    def rec_info():
+        return {"on": REC.active, "secs": round(REC.elapsed(det.n * T.HOP / T.SR), 1),
+                "saved": rec_saved["meta"], "ver": rec_saved["ver"]}
+
     def calib_info():
         return {"active": cal.active, "id": cal_id, "result": cal.result}
 
     def idle_publish(rms):
         publish(rms, start_hand=None if tracker.notes else tracker.start_hand, gate=gate,
                 knocks=knocks, anchor=anchor_info(), history=history, tracker=tracker, score=score_info(),
-                diag=diag, calib=calib_info())
+                diag=diag, calib=calib_info(), rec=rec_info())
 
     for block in blocks:
+        if REC.active and frame_no % 2 == 0:            # 約每 0.1 秒記一筆畫面
+            with LOCK:
+                snap = dict(STATE)
+            REC.snapshot(det.n * T.HOP / T.SR, snap)
         frame_no += 1
         t_now = frame_no * T.HOP / T.SR
         handle_clicks()
@@ -280,6 +316,7 @@ def _feed(blocks):
             if DEBUG:
                 print(f"{t_now:7.2f}s [解除] 食指鎖定（{int(ANCHOR_SEC)} 秒沒在那個把位彈）")
         fr = det.push(block)
+        REC.write(block)
         block_wall = time.monotonic()
         diag = make_diag(fr)
         if cal.push(block, det.n * T.HOP / T.SR) is not None:      # 延遲校正量完了
@@ -319,6 +356,7 @@ def _feed(blocks):
             tracker.add(fr.new, gap or frames_since_note > gap_frames)
             pl = tracker.placements[-1] if tracker.placements else None
             qz.on_note(fr.onset_time, fr.new, pl.string if pl else None, pl.fret if pl else None)
+            REC.note(fr.onset_time, midi_name(fr.new)[0], fr.new, pl.string if pl else None, pl.fret if pl else None)
             if qz.running and not calib_done and len(qz.notes) >= 6:
                 shift = qz.recalibrate(6)                # 前 6 個音彈完，自動校正一次延遲
                 calib_done = True
@@ -339,7 +377,7 @@ def _feed(blocks):
         if last_f is None:
             last_f = fr.f
         publish(fr.rms, fr.state, last_f, last_c, cur, tracker, history, gate=gate, knocks=knocks,
-                anchor=anchor_info(), score=score_info(), diag=diag, calib=calib_info())
+                anchor=anchor_info(), score=score_info(), diag=diag, calib=calib_info(), rec=rec_info())
 
 
 def mic_blocks(device):
@@ -486,6 +524,15 @@ svg{width:100%;height:auto;display:block}
 .dots{display:flex;gap:8px}.dots span{width:18px;height:18px;border-radius:50%;background:var(--line);transition:background .05s}
 .dots span.lit{background:var(--ok)}.dots span.lit.acc{background:var(--hit)}
 #mstat{color:var(--mute);font-size:13px}
+.reccard{margin-top:18px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 20px;
+  display:flex;flex-direction:column;gap:10px;font-size:15px}
+.reccard .row2{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center}
+.reccard label{display:flex;align-items:center;gap:6px;color:var(--mute)}
+.reccard input[type=text]{font:inherit;padding:3px 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);width:180px}
+.reccard select{font:inherit;padding:3px 6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);max-width:420px}
+.recbtn{font:inherit;font-size:15px;font-weight:600;padding:6px 16px;border-radius:10px;border:none;background:#c0392b;color:#fff;cursor:pointer}
+.recbtn.on{animation:blink 1s steps(2) infinite}@keyframes blink{50%{opacity:.55}}
+.reccard a{color:var(--ok);font-size:13px}
 .scorecard{margin-top:18px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px 16px}
 #score{color:var(--ink);min-height:60px}
 #score .playing,#score .playing path{fill:var(--hit)!important;stroke:var(--hit)}
@@ -529,6 +576,22 @@ svg{width:100%;height:auto;display:block}
   <button id="calgo" class="btn">自動測量延遲</button>
   <button id="mcal" class="btn">用剛彈的音微調</button>
   <label>斷音 <select id="relmode"><option value="easy" selected>容易斷</option><option value="normal">一般</option><option value="hard">不容易斷</option></select></label>
+</section>
+<section class="reccard">
+  <div class="row2">
+    <button id="recgo" class="recbtn">● 開始錄製</button>
+    <label>名稱 <input id="recname" type="text" placeholder="（可不填，預設用時間）"></label>
+    <span id="recstat" style="color:var(--mute)">錄製會存下：麥克風的原始聲音、畫面（音名、指板、TAB）、樂譜（有開節拍器時）</span>
+  </div>
+  <div class="row2">
+    <label>錄音紀錄 <select id="recsel"><option value="">（還沒有錄音）</option></select></label>
+    <button id="recref" class="btn">重新整理</button>
+    <label><input id="rpaudio" type="checkbox" checked> 原始錄音</label>
+    <label><input id="rpscore" type="checkbox" checked> 樂譜合成</label>
+    <button id="rpgo" class="go">▶ 回放錄音</button>
+    <span id="rpstat" style="color:var(--mute);font-size:13px"></span>
+    <span id="reclinks"></span>
+  </div>
 </section>
 <section class="board"><svg id="fb" viewBox="0 0 1200 250" role="img" aria-label="吉他指板"></svg>
 <div class="hint"><span>滑鼠：彈奏中點空心圓 → 固定目前的音，並把食指鎖定在那一格；沒在彈時點任一格 → 鎖定食指位置。
@@ -774,6 +837,7 @@ function schedulePlayback(ctx,sc,t0,speed,withClick){
   for(let i=0;i<play.length;i++){
     const [st,du,midi,cont]=play[i];times.push(t0+st*step);
     if(midi<0||cont)continue;
+    if(!(ctx instanceof OfflineAudioContext)&&t0+st*step<ctx.currentTime-0.01)continue;   // 已經過去的音不排
     let total=du;for(let j=i+1;j<play.length&&play[j][3]===1;j++)total+=play[j][1];   // 連結線：合成一個長音
     nodes.push(playNote(ctx,master,t0+st*step,midi,total*step));
   }
@@ -826,6 +890,108 @@ function playLoop(){
   requestAnimationFrame(playLoop);
 }
 $("pgo").addEventListener("click",()=>playing?stopPlay(true):startPlay());
+
+// ---- 錄製（Python 端存聲音＋畫面＋樂譜）----
+let recOn=false, recVer=null;
+$("recgo").addEventListener("click",()=>post(recOn?{rec:"stop"}:{rec:"start",name:$("recname").value}));
+function fmtTime(s){s=Math.max(0,Math.round(s));return String(Math.floor(s/60)).padStart(2,"0")+":"+String(s%60).padStart(2,"0")}
+async function onRec(r){
+  if(!r)return;
+  recOn=r.on;
+  $("recgo").textContent=r.on?`■ 停止並儲存（${fmtTime(r.secs)}）`:"● 開始錄製";
+  $("recgo").classList.toggle("on",r.on);
+  if(recVer===null){recVer=r.ver;return}
+  if(r.ver!==recVer){                                   // 剛存好一筆
+    recVer=r.ver;
+    const m=r.saved;
+    if(m&&m.has_score){                                 // 把目前畫好的五線譜存成 SVG
+      const svg=document.querySelector("#score svg");
+      if(svg)await fetch("/pin",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({rec:"svg",id:m.id,svg:svg.outerHTML})});
+    }
+    await loadRecs(m?m.id:null);
+    $("recstat").textContent=m?`已儲存「${m.name}」：${m.duration.toFixed(1)} 秒、${m.notes} 個音${m.has_score?"、含樂譜":""}（在 recordings/${m.id}）`:"";
+  }
+}
+let recList=[];
+async function loadRecs(selectId){
+  try{recList=await (await fetch("/recordings")).json()}catch(e){recList=[]}
+  const sel=$("recsel"), keep=selectId||sel.value;
+  sel.innerHTML=recList.length?"":'<option value="">（還沒有錄音）</option>';
+  recList.forEach(m=>{const o=document.createElement("option");o.value=m.id;
+    o.textContent=`${m.name}｜${m.created.slice(5,16)}｜${m.duration.toFixed(1)} 秒｜${m.notes} 個音${m.has_score?`｜♪ ${m.bpm} BPM`:""}`;sel.appendChild(o)});
+  if(keep&&recList.some(m=>m.id===keep))sel.value=keep;
+  showRecLinks();
+}
+function showRecLinks(){
+  const m=recList.find(x=>x.id===$("recsel").value);
+  $("rpscore").disabled=!(m&&m.has_score);
+  $("reclinks").innerHTML=m?`下載：<a href="/recordings/${m.id}/audio.wav" download="${m.id}.wav">聲音 WAV</a>`
+    +(m.has_score?` · <a href="/recordings/${m.id}/score.abc" download="${m.id}.abc">樂譜 ABC</a> · <a href="/recordings/${m.id}/score.svg" download="${m.id}.svg">樂譜圖 SVG</a>`:""):"";
+}
+$("recsel").addEventListener("change",showRecLinks);
+$("recref").addEventListener("click",()=>loadRecs());
+loadRecs();
+
+// ---- 回放錄音：原始錄音／樂譜合成可以分開開關；畫面照當時的快照重現 ----
+let replay=null;
+async function startReplay(){
+  const id=$("recsel").value;if(!id){toast("請先選一筆錄音");return}
+  if(playing)stopPlay(true);
+  $("rpstat").textContent="載入中…";
+  const ses=await (await fetch(`/recordings/${id}/session.json`)).json();
+  ac=ac||new (window.AudioContext||window.webkitAudioContext)();await ac.resume();nb=nb||noiseBuf();
+  const useAudio=$("rpaudio").checked, useScore=$("rpscore").checked&&!!ses.score;
+  const nodes=[];let audioBuf=null;
+  if(useAudio){
+    const ab=await (await fetch(`/recordings/${id}/audio.wav`)).arrayBuffer();
+    audioBuf=await ac.decodeAudioData(ab);
+  }
+  const t0=ac.currentTime+0.3;
+  let master=ac.createGain();master.gain.value=$("pvol").value/100;master.connect(ac.destination);
+  if(audioBuf){const src=ac.createBufferSource();src.buffer=audioBuf;src.connect(master);src.start(t0);nodes.push(src)}
+  let times=null, els=[];
+  if(ses.score){
+    lastAbc=ses.score.abc;                            // 換成這筆錄音的譜
+    ABCJS.renderAbc("score",ses.score.abc,{responsive:"resize",staffwidth:1100,paddingtop:0,paddingbottom:0,add_classes:true,
+      foregroundColor:getComputedStyle(document.body).color});
+    els=marks();
+    const step=60/ses.score.bpm*4/ses.score.sub;
+    times=ses.score.play.map(p=>t0+ses.score.offset+p[0]*step);
+    $("scoreinfo").textContent=`（回放錄音「${ses.name}」的譜：${ses.score.bpm} BPM，最小 ${ses.score.sub} 分音符）`;
+    if(useScore){const r=schedulePlayback(ac,ses.score,t0+ses.score.offset,1,$("pclick").checked);nodes.push(...r.nodes)}
+  }
+  replay={ses,t0,nodes,si:0,tab:null,els,times,mi:-1,end:t0+ses.duration+0.3};
+  $("diag").textContent="診斷：（回放錄音中，畫面是當時錄下來的）";
+  $("rpgo").textContent="■ 停止回放";$("rpgo").classList.add("on");
+  $("rpstat").textContent=`回放「${ses.name}」：`+[useAudio?"原始錄音":null,useScore?"樂譜合成":null].filter(Boolean).join("＋")+(useAudio||useScore?"":"只有畫面");
+  requestAnimationFrame(replayLoop);
+}
+function stopReplay(manual){
+  if(!replay)return;
+  if(manual)replay.nodes.forEach(n=>{try{n.stop()}catch(e){}});
+  replay.els.forEach(e=>e.classList.remove("playing"));
+  replay=null;lastAbc=null;                            // 回到即時畫面（譜會重畫成目前的）
+  $("rpgo").textContent="▶ 回放錄音";$("rpgo").classList.remove("on");
+  $("rpstat").textContent=manual?"已停止":"回放結束";
+}
+function replayLoop(){
+  if(!replay||!ac)return;
+  const now=ac.currentTime, rel=now-replay.t0, sn=replay.ses.snapshots;
+  if(now>replay.end){stopReplay(false);return}
+  let latest=null;
+  while(replay.si<sn.length&&sn[replay.si][0]<=rel){
+    const s=sn[replay.si][1];if(s.tab)replay.tab=s.tab;latest=s;replay.si++;
+  }
+  if(latest)update(Object.assign({},latest,{tab:replay.tab}),true);   // 畫面照當時的樣子
+  if(replay.times){                                    // 譜上正在播的音符變紅
+    let i=replay.mi;while(i+1<replay.times.length&&replay.times[i+1]<=now)i++;
+    if(i!==replay.mi){replay.els.forEach(e=>e.classList.remove("playing"));if(replay.els[i])replay.els[i].classList.add("playing");replay.mi=i}
+  }
+  $("rpstat").textContent=`回放「${replay.ses.name}」 ${fmtTime(Math.max(0,rel))} / ${fmtTime(replay.ses.duration)}`;
+  requestAnimationFrame(replayLoop);
+}
+$("rpgo").addEventListener("click",()=>replay?stopReplay(true):startReplay());
 $("pvol").addEventListener("input",()=>{             // 播放中也可以直接調
   const v=+$("pvol").value;$("pvolv").textContent=v+"%";
   if(playing&&ac)playing.master.gain.setTargetAtTime(v/100,ac.currentTime,0.03);
@@ -854,10 +1020,11 @@ function showDiag(g){
   const cur=g.cur?`目前採用 <b>${g.cur}</b>`:"目前沒有音";
   $("diag").innerHTML=`診斷：${heard}｜${cur}`+(g.why?`｜<span style="color:var(--hit)">${g.why}</span>`:"");
 }
-function update(d){
+function update(d,fromReplay){
   const app=$("app");
-  onCalib(d.calib);
-  if(playing)return;                   // 回放中：畫面交給回放
+  if(!fromReplay){onRec(d.rec);onCalib(d.calib)}
+  if(replay&&!fromReplay)return;       // 回放錄音中：畫面交給錄下來的快照
+  if(playing&&!fromReplay)return;      // 回放譜中：畫面交給回放
   showDiag(d.diag);
   drawScore(d.score);
   if(d.score&&d.score.running&&!mOn&&!ac){$("mstat").textContent=`節拍器（示範）：${d.score.bpm} BPM、最小 ${d.score.sub} 分音符`}
@@ -918,7 +1085,16 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", 0))
             data = json.loads(self.rfile.read(n) or b"{}")
             recv = time.monotonic()
-            if data.get("metro"):
+            if data.get("rec") == "svg":                 # 網頁把畫好的樂譜圖送來存（直接寫檔，不經過聽音執行緒）
+                ok = REC.save_svg(str(data.get("id", "")), str(data.get("svg", "")))
+                body = json.dumps({"msg": "樂譜圖已儲存" if ok else "樂譜圖沒有儲存"}, ensure_ascii=False).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if data.get("metro") or data.get("rec"):
                 cmd = dict(data, event=threading.Event(), reply=None, recv=recv)
             elif data.get("clear"):
                 cmd = {"clear": True, "event": threading.Event(), "reply": None}
@@ -963,6 +1139,30 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(0.03)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
+        elif self.path == "/recordings":                # 錄音清單
+            body = json.dumps(REC.list(), ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/recordings/"):      # 錄音檔案：/recordings/<id>/<檔名>
+            parts = self.path.split("?")[0].split("/")
+            p = REC.path(parts[2], parts[3]) if len(parts) == 4 else None
+            if p is None:
+                self.send_error(404)
+                return
+            ctype = {"wav": "audio/wav", "json": "application/json; charset=utf-8",
+                     "abc": "text/plain; charset=utf-8", "svg": "image/svg+xml"}[p.rsplit(".", 1)[1]]
+            with open(p, "rb") as fh:
+                body = fh.read()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/abcjs.js":                  # 內建的 abcjs（五線譜），不用網路
             path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "abcjs-basic-min.js")
             try:

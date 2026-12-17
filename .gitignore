@@ -10,3 +10,5 @@ __pycache__/
 node_modules/
 snapshots/
 *.eim
+# 指板顯示的錄音（聲音＋畫面＋樂譜），不進版控
+recordings/
