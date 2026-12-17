@@ -26,6 +26,7 @@ import numpy as np
 import tuner as T
 from detector import NoteDetector
 from rhythm import Quantizer
+from calib import LatencyCalibrator
 from knockfilter import knock
 from position import HandTracker, candidates
 
@@ -55,7 +56,7 @@ def midi_name(m):
 
 
 def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, history=(),
-            start_hand=None, gate=None, knocks=0, anchor=None, score=None, diag=None):
+            start_hand=None, gate=None, knocks=0, anchor=None, score=None, diag=None, calib=None):
     with LOCK:
         STATE.clear()
         STATE["state"] = state
@@ -66,6 +67,8 @@ def publish(rms, state=None, f=None, cents=None, note=None, tracker=None, histor
             STATE["score"] = score
         if diag is not None:
             STATE["diag"] = diag
+        if calib is not None:
+            STATE["calib"] = calib
         if anchor and anchor[0]:
             STATE["anchor"], STATE["anchor_left"] = anchor[0], int(anchor[1])
         if gate is not None and gate.ignored:
@@ -122,6 +125,8 @@ def _feed(blocks):
     since_live = 0               # 距離上一次「真的琴弦聲」的幀數（被擋掉的聲音不算）
     reset_frames = int(RESET_SEC * T.SR / T.HOP)
     qz = Quantizer()             # 節拍器開著時，把音對齊格子寫成譜
+    cal = LatencyCalibrator(T.SR)   # 延遲校正：節拍器打 8 下，量麥克風收到的時間差
+    cal_id = 0                   # 每次量完 +1（網頁靠這個知道有新結果）
     calib_done = False           # 前幾個音彈完後自動校正一次延遲
     block_wall = time.monotonic()   # 上一個音訊區塊處理完的時間（換算網頁指令的時間點用）
     frame_no, anchor_last = 0, 0 # 食指鎖定：最後一次「在鎖定的把位彈音」或點擊的幀
@@ -167,6 +172,13 @@ def _feed(blocks):
             qz.start(t0, bpm, sub, beats)
             calib_done = act == "start_rel"
             return f"節拍器開始：{int(bpm)} BPM、最小 {sub} 分音符、{beats}/4 拍"
+        if act == "calib_start":
+            # 和「開始節拍器」同一套時間換算，但不加任何延遲：量到的差就是要補的延遲
+            now_audio = det.n * T.HOP / T.SR
+            t0 = now_audio + (cmd["recv"] - block_wall) + cmd.get("lead_ms", 300) / 1000
+            mode = "speaker" if cmd.get("mode", "speaker") == "speaker" else "pluck"
+            cal.start(t0, 60.0 / float(cmd.get("bpm", 100)), int(cmd.get("beats", 8)), mode)
+            return "測量中：" + ("請保持安靜，讓麥克風聽節拍器" if mode == "speaker" else "跟著每一拍撥一下弦（或拍手）")
         if act == "stop":
             qz.stop()
             return "節拍器停止（譜保留著）"
@@ -244,10 +256,13 @@ def _feed(blocks):
             d["why"] = "保留顯示上一個音"
         return d
 
+    def calib_info():
+        return {"active": cal.active, "id": cal_id, "result": cal.result}
+
     def idle_publish(rms):
         publish(rms, start_hand=None if tracker.notes else tracker.start_hand, gate=gate,
                 knocks=knocks, anchor=anchor_info(), history=history, tracker=tracker, score=score_info(),
-                diag=diag)
+                diag=diag, calib=calib_info())
 
     for block in blocks:
         frame_no += 1
@@ -260,6 +275,10 @@ def _feed(blocks):
         fr = det.push(block)
         block_wall = time.monotonic()
         diag = make_diag(fr)
+        if cal.push(block, det.n * T.HOP / T.SR) is not None:      # 延遲校正量完了
+            cal_id += 1
+            if DEBUG:
+                print(f"{t_now:7.2f}s [延遲] {cal.result['msg']}")
         if fr.released:
             qz.on_release(fr.t)
         frames_since_note += 1
@@ -313,7 +332,7 @@ def _feed(blocks):
         if last_f is None:
             last_f = fr.f
         publish(fr.rms, fr.state, last_f, last_c, cur, tracker, history, gate=gate, knocks=knocks,
-                anchor=anchor_info(), score=score_info(), diag=diag)
+                anchor=anchor_info(), score=score_info(), diag=diag, calib=calib_info())
 
 
 def mic_blocks(device):
@@ -498,8 +517,10 @@ svg{width:100%;height:auto;display:block}
   <label>音量 <input id="mvol" type="range" min="0" max="100" value="60" style="width:80px"></label>
   <div class="dots" id="dots"></div>
   <span id="mstat">先按開始，聽 1 小節預備拍後再彈；建議戴耳機或把音量調小</span>
-  <label>延遲 <input id="lat" type="number" step="10" value="0" style="width:60px"> ms</label>
-  <button id="mcal" class="btn">校正</button>
+  <label>延遲 <input id="lat" type="number" step="5" value="0" style="width:64px"> ms</label>
+  <label><select id="calmode"><option value="speaker">讓麥克風聽節拍器（喇叭）</option><option value="pluck">跟著拍子撥弦／拍手（戴耳機）</option></select></label>
+  <button id="calgo" class="btn">自動測量延遲</button>
+  <button id="mcal" class="btn">用剛彈的音微調</button>
 </section>
 <section class="board"><svg id="fb" viewBox="0 0 1200 250" role="img" aria-label="吉他指板"></svg>
 <div class="hint"><span>滑鼠：彈奏中點空心圓 → 固定目前的音，並把食指鎖定在那一格；沒在彈時點任一格 → 鎖定食指位置。
@@ -672,6 +693,39 @@ async function stopMetro(){
 }
 $("mgo").addEventListener("click",()=>mOn?stopMetro():startMetro());
 $("mcal").addEventListener("click",()=>post({metro:"calibrate"}));
+
+// ---- 延遲自動測量：節拍器打 8 下（100 BPM），Python 量麥克風收到的時間差 ----
+let calBusy=false, calSeen=null;
+try{const v=localStorage.getItem("micLatencyMs");if(v!==null)$("lat").value=v}catch(e){}   // 上次量到的延遲
+$("lat").addEventListener("change",()=>{try{localStorage.setItem("micLatencyMs",$("lat").value)}catch(e){}});
+async function startCalib(){
+  if(calBusy)return;
+  if(mOn)await stopMetro();
+  ac=ac||new (window.AudioContext||window.webkitAudioContext)();await ac.resume();nb=nb||noiseBuf();
+  const bpm=100, beats=8, lead=0.3, dt=60/bpm, t0=ac.currentTime+lead, mode=$("calmode").value;
+  buildDots(4);
+  for(let k=0;k<beats;k++){
+    const t=t0+k*dt;click(t,0);                          // 每一拍都用最清楚的重拍聲
+    setTimeout(()=>{flash(k%4);$("mstat").textContent=`測量延遲中… 第 ${k+1}/${beats} 拍`+(mode==="speaker"?"（請保持安靜）":"（跟著拍子撥弦）")},
+               Math.max(0,(t-ac.currentTime)*1000));
+  }
+  calBusy=true;$("calgo").disabled=true;
+  await post({metro:"calib_start",bpm,beats,lead_ms:lead*1000,mode});
+  setTimeout(()=>{if(calBusy){calBusy=false;$("calgo").disabled=false;$("mstat").textContent="測量逾時，請再試一次"}},(lead+beats*dt+3)*1000);
+}
+function onCalib(c){
+  if(!c)return;
+  if(calSeen===null){calSeen=c.id;return}              // 打開網頁時已經有的舊結果不算
+  if(c.id===calSeen||!c.result)return;
+  calSeen=c.id;calBusy=false;$("calgo").disabled=false;
+  const r=c.result;
+  if(r.ok){
+    $("lat").value=r.latency_ms;try{localStorage.setItem("micLatencyMs",r.latency_ms)}catch(e){}
+    $("mstat").textContent=r.msg+"，已套用到延遲（下次開始節拍器生效）";
+  }else $("mstat").textContent=r.msg;
+  toast(r.msg);
+}
+$("calgo").addEventListener("click",startCalib);
 $("clearScore").addEventListener("click",()=>post({metro:"clear"}));
 buildDots(4);
 
@@ -789,6 +843,7 @@ function showDiag(g){
 }
 function update(d){
   const app=$("app");
+  onCalib(d.calib);
   if(playing)return;                   // 回放中：畫面交給回放
   showDiag(d.diag);
   drawScore(d.score);
