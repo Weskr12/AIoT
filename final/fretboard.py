@@ -430,14 +430,19 @@ def mic_blocks(device):
 
 
 def alsa_device() -> str:
-    """找第一個能錄音的 ALSA 裝置（USB 麥克風），回傳 plughw:卡,裝置（plughw 會自動轉取樣率和聲道數）"""
+    """找錄音裝置，回傳 plughw:卡,裝置（plughw 會自動轉取樣率和聲道數）
+    優先 USB 麥克風；其次 UAC2 Gadget（UNO Q 當電腦的 USB 音效卡：電腦播給「UNO Q Audio」的聲音）；
+    UNO Q 內建的 Imola 音效晶片沒有麥克風，不用"""
     import re
     import subprocess
     out = subprocess.run(["arecord", "-l"], capture_output=True, text=True).stdout
-    m = re.search(r"card (\d+):.*?device (\d+):", out)
-    if not m:
-        raise SystemExit("找不到錄音裝置：請插上 USB 麥克風（arecord -l 看得到才行）")
-    return f"plughw:{m.group(1)},{m.group(2)}"
+    cards = [(m.group(1), m.group(2), m.group(0)) for m in re.finditer(r"^card (\d+):.*?device (\d+):.*$", out, re.M)]
+    cards = [c for c in cards if "imola" not in c[2].lower()]
+    usb = [c for c in cards if "gadget" not in c[2].lower()]
+    pick = (usb or cards or [None])[0]
+    if pick is None:
+        raise SystemExit("找不到錄音裝置：請插上 USB 麥克風，或把 UNO Q 用 USB 接電腦（UNO Q Audio）")
+    return f"plughw:{pick[0]},{pick[1]}"
 
 
 def raw_blocks(f):
@@ -455,18 +460,32 @@ def raw_blocks(f):
 
 
 def alsa_blocks(device):
-    """用 arecord 收音（UNO Q 等 Linux 板子：不用裝 PortAudio／sounddevice）"""
+    """用 arecord 收音（UNO Q 等 Linux 板子：不用裝 PortAudio／sounddevice）。
+    arecord 結束時（例如電腦還沒開始送聲音給 UNO Q Audio）自動重開，不會讓聽音停掉"""
     import subprocess
-    if device in (None, "auto"):
-        device = alsa_device()
-    print(f"麥克風（ALSA）：{device}")
-    cmd = ["arecord", "-q", "-D", device, "-f", "S16_LE", "-r", str(T.SR), "-c", "1", "-t", "raw",
+    dev = alsa_device() if device in (None, "auto") else device
+    print(f"麥克風（ALSA）：{dev}", flush=True)
+    cmd = ["arecord", "-q", "-D", dev, "-f", "S16_LE", "-r", str(T.SR), "-c", "1", "-t", "raw",
            "--buffer-time=200000"]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-    try:
-        yield from raw_blocks(p.stdout)
-    finally:
-        p.kill()
+    fails = 0
+    while True:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        got = 0
+        try:
+            for block in raw_blocks(p.stdout):
+                got += 1
+                yield block
+        finally:
+            p.kill()
+            p.wait()
+        if got > 20:
+            fails = 0
+            print("[收音中斷，自動重開 arecord]", flush=True)
+        else:
+            fails += 1
+            if fails in (1, 10) or fails % 60 == 0:
+                print(f"[還收不到聲音（第 {fails} 次重試）：電腦有在播給「UNO Q Audio」嗎？]", flush=True)
+        time.sleep(1.0)
 
 
 def stdin_blocks():
