@@ -250,7 +250,7 @@ def selftest():
             if fr.new is not None:
                 qz.on_note(fr.onset_time, fr.new)
             if fr.released:
-                qz.on_release(fr.t)
+                qz.on_release(fr.release_time if fr.release_time is not None else fr.t)
         return qz
 
     nm = lambda m: "休" if m is None else ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][m % 12] + str(m // 12 - 1)
@@ -260,11 +260,17 @@ def selftest():
         sig, t0 = perform(score, bpm, sub, jitter, seed, staccato)
         qz = transcribe(sig, t0, bpm, sub)
         want, q = [], 0
-        for m, d in score:
-            if want and m is None and want[-1][2] is None:
+        for k, (m, d) in enumerate(score):
+            if k in staccato and m is not None:           # 斷奏：實際只響一半，後面是休止
+                h = max(1, d // 2)
+                want.append((q, h, m))
+                want.append((q + h, d - h, None))
+            elif want and m is None and want[-1][2] is None:
                 want[-1] = (want[-1][0], want[-1][1] + d, None)
             else:
                 want.append((q, d, m))
+            if len(want) >= 2 and want[-1][2] is None and want[-2][2] is None:
+                want[-2:] = [(want[-2][0], want[-2][1] + want[-1][1], None)]
             q += d
         got = qz.events()
         # 最後一個音的長度取決於聲音何時消失，不列入比對
@@ -290,6 +296,9 @@ def selftest():
     # 3) 16 分音符
     six = [(57, 1), (59, 1), (60, 1), (62, 1), (64, 2), (62, 2), (60, 4), (59, 2), (57, 2), (55, 4), (57, 8)]
     check("16 分音符樂句", six, 80, 16, 25, seed=2)
+    # 3.5) 斷奏：每個音只響一半就用手止音 → 譜上要出現休止符
+    stac = [(60, 2), (62, 2), (64, 2), (65, 2), (67, 4), (65, 2), (64, 2), (62, 2), (60, 2)]
+    check("斷奏（每個音響一半就止音）", stac, 100, 8, 30, seed=4, staccato=tuple(range(len(stac) - 1)))
     # 4) 跨小節的長音（連結線）
     tie = [(60, 6), (62, 4), (64, 6), (65, 8), (67, 8)]
     check("跨小節的長音", tie, 120, 8, 30, seed=3)

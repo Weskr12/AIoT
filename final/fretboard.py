@@ -46,6 +46,7 @@ RESET_SEC = 2.0              # 靜音超過這個秒數 → 當作新的一段�
 OUTLIER_SEMITONES = 12       # 抗干擾：比最近的音高出超過幾個半音算離群（0 = 關閉）
 OUTLIER_SEC = 0.28           # 抗干擾：離群的高音要持續多久才接受（撐不到就忽略）
 ANCHOR_SEC = 60.0            # 滑鼠鎖定食指位置的時效：這麼久沒在那個把位彈任何音才自動解除
+RELEASE_MODE = "easy"        # 斷音：easy 容易斷／normal 一般／hard 不容易斷
 LEVEL_DROP_DB = 20.0         # 新音不能比最近彈的音小這麼多 dB（過濾小聲的背景聲音；0 = 關閉）
 KNOCK_FILTER = True          # 敲擊過濾：泛音太少或衰減太快（像敲到琴體）的聲音不算數
 DEBUG = False                # 在終端機印出每次判斷的理由
@@ -109,7 +110,7 @@ def feed(blocks):
 
 def _feed(blocks):
     """音訊 → NoteDetector（音高、撥弦、敲擊過濾、新音判斷）→ HandTracker（把位推論）→ 網頁"""
-    det = NoteDetector(knock_filter=KNOCK_FILTER, level_drop_db=LEVEL_DROP_DB,
+    det = NoteDetector(knock_filter=KNOCK_FILTER, level_drop_db=LEVEL_DROP_DB, release=RELEASE_MODE,
                        confirm_frames=CONFIRM_FRAMES, outlier_semitones=OUTLIER_SEMITONES,
                        outlier_frames=max(CONFIRM_FRAMES, round(OUTLIER_SEC * T.SR / T.HOP)))
     gate = det.gate
@@ -172,6 +173,12 @@ def _feed(blocks):
             qz.start(t0, bpm, sub, beats)
             calib_done = act == "start_rel"
             return f"節拍器開始：{int(bpm)} BPM、最小 {sub} 分音符、{beats}/4 拍"
+        if act == "release_mode":
+            mode = cmd.get("value", "easy")
+            if mode in ("easy", "normal", "hard"):
+                det.set_release(mode)
+                return "斷音：" + {"easy": "容易斷", "normal": "一般", "hard": "不容易斷"}[mode]
+            return "?"
         if act == "calib_start":
             # 和「開始節拍器」同一套時間換算，但不加任何延遲：量到的差就是要補的延遲
             now_audio = det.n * T.HOP / T.SR
@@ -280,7 +287,7 @@ def _feed(blocks):
             if DEBUG:
                 print(f"{t_now:7.2f}s [延遲] {cal.result['msg']}")
         if fr.released:
-            qz.on_release(fr.t)
+            qz.on_release(fr.release_time if fr.release_time is not None else fr.t)
         frames_since_note += 1
         since_live += 1
         since_rej += 1
@@ -521,6 +528,7 @@ svg{width:100%;height:auto;display:block}
   <label><select id="calmode"><option value="speaker">讓麥克風聽節拍器（喇叭）</option><option value="pluck">跟著拍子撥弦／拍手（戴耳機）</option></select></label>
   <button id="calgo" class="btn">自動測量延遲</button>
   <button id="mcal" class="btn">用剛彈的音微調</button>
+  <label>斷音 <select id="relmode"><option value="easy" selected>容易斷</option><option value="normal">一般</option><option value="hard">不容易斷</option></select></label>
 </section>
 <section class="board"><svg id="fb" viewBox="0 0 1200 250" role="img" aria-label="吉他指板"></svg>
 <div class="hint"><span>滑鼠：彈奏中點空心圓 → 固定目前的音，並把食指鎖定在那一格；沒在彈時點任一格 → 鎖定食指位置。
@@ -726,6 +734,11 @@ function onCalib(c){
   toast(r.msg);
 }
 $("calgo").addEventListener("click",startCalib);
+// ---- 斷音模式：止音（聲音突然變小）多敏感、同一個音重撥多容易分開 ----
+try{const v=localStorage.getItem("releaseMode");if(v){$("relmode").value=v}}catch(e){}
+$("relmode").addEventListener("change",()=>{try{localStorage.setItem("releaseMode",$("relmode").value)}catch(e){};
+  post({metro:"release_mode",value:$("relmode").value})});
+setTimeout(()=>post({metro:"release_mode",value:$("relmode").value}),500);   // 打開網頁時同步一次
 $("clearScore").addEventListener("click",()=>post({metro:"clear"}));
 buildDots(4);
 
@@ -972,7 +985,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global OUTLIER_SEMITONES, OUTLIER_SEC, KNOCK_FILTER, DEBUG, ANCHOR_SEC, LEVEL_DROP_DB
+    global OUTLIER_SEMITONES, OUTLIER_SEC, KNOCK_FILTER, DEBUG, ANCHOR_SEC, LEVEL_DROP_DB, RELEASE_MODE
     ap = argparse.ArgumentParser(description="吉他指板即時顯示")
     ap.add_argument("--device", type=int, default=None, help="麥克風裝置編號")
     ap.add_argument("--demo", action="store_true", help="播放內建示範旋律，不用麥克風")
@@ -988,6 +1001,8 @@ def main():
     ap.add_argument("--anchor-sec", type=float, default=ANCHOR_SEC,
                     help=f"滑鼠鎖定食指位置的時效：幾秒沒在那個把位彈才自動解除（預設 {int(ANCHOR_SEC)}）")
     ap.add_argument("--no-knock-filter", action="store_true", help="關閉敲擊過濾")
+    ap.add_argument("--release", choices=["easy", "normal", "hard"], default=RELEASE_MODE,
+                    help="斷音：easy 容易斷（預設）／normal 一般／hard 不容易斷")
     ap.add_argument("--level-db", type=float, default=LEVEL_DROP_DB,
                     help=f"新音不能比最近彈的音小幾 dB（過濾小聲的背景聲音，0 = 關閉；預設 {int(LEVEL_DROP_DB)}）")
     ap.add_argument("--record", metavar="FILE.wav", help="把收到的聲音錄成 WAV 檔（回報問題用）")
@@ -999,6 +1014,7 @@ def main():
     KNOCK_FILTER, DEBUG = not a.no_knock_filter, a.debug
     ANCHOR_SEC = a.anchor_sec
     LEVEL_DROP_DB = a.level_db
+    RELEASE_MODE = a.release
 
     if a.demo_rhythm:
         source = demo_rhythm_blocks()

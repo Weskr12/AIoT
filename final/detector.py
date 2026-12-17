@@ -22,6 +22,19 @@ from knockfilter import KnockFilter
 from notegate import NoteGate, OnsetDetector
 
 
+# 斷音（音符放開）與重撥的判斷寬鬆程度
+#   drop  ：這個音自己的泛音比剛撥時小這麼多 dB → 放開（連續 2 幀）。按著的長音也會慢慢衰減，
+#           這個值太小長音會被切斷，所以三種模式都維持 35 dB
+#   fast  ：約 93 ms 內掉這麼多 dB → 用手止音了，馬上算放開（None＝不看）。
+#           自然衰減就算是高音也大約每秒 40 dB 以內（93 ms 不到 4 dB），不會誤判
+#   rp_fr ：同一個音重撥，距離上一個音至少幾幀；rp_db：泛音至少上升幾 dB
+RELEASE_MODES = {
+    "easy":   dict(drop=35.0, fast=7.0, rp_fr=3, rp_db=2.0),    # 容易斷（預設）
+    "normal": dict(drop=35.0, fast=10.0, rp_fr=4, rp_db=3.0),   # 一般
+    "hard":   dict(drop=35.0, fast=None, rp_fr=4, rp_db=3.0),   # 不容易斷（修改前的行為）
+}
+
+
 @dataclass
 class Frame:
     f: float | None          # 這幀的頻率（保留顯示時是上一個值）
@@ -35,14 +48,23 @@ class Frame:
     rms: float
     t: float = 0.0           # 這一幀最新一個樣本的時間（秒，從開始收音算起）
     onset_time: float | None = None   # 新音的撥弦時間（秒）
-    released: bool = False   # 目前的音放開了（音量掉到很小，或比剛撥時小 35 dB 以上）
+    released: bool = False   # 目前的音放開了（聲音很小、泛音比剛撥時小很多，或突然變小＝止音）
+    release_time: float | None = None   # 放開的時間（秒，用原始波形精修過）
 
 
 class NoteDetector:
-    def __init__(self, knock_filter: bool = True, level_drop_db: float = 20.0, **gate_kwargs):
+    def __init__(self, knock_filter: bool = True, level_drop_db: float = 20.0, release: str = "easy",
+                 **gate_kwargs):
         self.level_drop_db = level_drop_db      # 0 = 關閉音量比較
         self.note_db = None                     # 最近彈的音「自己的泛音」能量（dB），停頓時每秒降 1 dB
         self.note_peak = None                   # 最近彈的音剛撥下去時的整體音量（dB，判斷放開用）
+        rel = RELEASE_MODES[release]
+        gate_kwargs.setdefault("repluck_frames", rel["rp_fr"])
+        gate_kwargs.setdefault("repluck_rise_db", rel["rp_db"])
+        self.rel = rel
+        self.cur_hdb = None                     # 目前這個音自己的泛音能量（這一幀）
+        self.h_peak = None                      # 這個音剛撥下去時泛音能量的最大值
+        self.h_hist: list[float] = []           # 這個音最近幾幀的泛音能量
         self.tuner = T.Tuner()
         self.kf = KnockFilter(T.SR, knock_filter)
         self.onset = OnsetDetector(T.SR)
@@ -54,7 +76,15 @@ class NoteDetector:
         self.raw = np.zeros(T.HOP * 8, dtype=np.float32)   # 最近約 0.37 秒的原始波形（精修撥弦時間用）
         self.last_onset = -1.0                  # 上一個音的撥弦時間
         self.sounding = False                   # 目前有沒有音在響（給「放開」判斷）
+        self.since_new = 0                      # 距離新音確認幾幀
         self.quiet = 0                          # 連續很小聲的幀數
+
+    def set_release(self, mode: str):
+        """切換斷音模式（容易斷／一般／不容易斷）"""
+        rel = RELEASE_MODES[mode]
+        self.rel = rel
+        self.gate.repluck_frames = rel["rp_fr"]
+        self.gate.repluck_rise_db = rel["rp_db"]
 
     def _harmonic_rise(self) -> float:
         """目前確認的音，自己的泛音能量比前幾幀最低點高出幾 dB（判斷重撥用）"""
@@ -65,6 +95,7 @@ class NoteDetector:
         if cur != self.harm_note:
             self.harm_hist, self.harm_note = [], cur
         db = self.onset.harmonic_db(440 * 2 ** ((cur - 69) / 12))
+        self.cur_hdb = db
         rise = db - min(self.harm_hist) if self.harm_hist else 0.0
         self.harm_hist = (self.harm_hist + [db])[-3:]
         return rise
@@ -79,15 +110,45 @@ class NoteDetector:
             fr.onset_time = self._refine_onset(rough) if "撥" in self.gate.last_reason else rough
             self.last_onset = fr.onset_time
             self.sounding, self.quiet = True, 0
+            self.h_peak, self.h_hist, self.since_new = None, [], 0
         elif self.sounding:
+            self.since_new += 1
+            h = self.cur_hdb
+            if h is not None and self.since_new <= 3:          # 剛撥下去那幾幀：記泛音能量的最大值
+                self.h_peak = h if self.h_peak is None else max(self.h_peak, h)
             db = 20 * np.log10(max(fr.rms, 1e-9))
             peak = self.note_peak if self.note_peak is not None else db
-            quiet = fr.rms < 2 * T.RMS_GATE or db < peak - 35
+            # 「變很小」看整體音量（和修改前一樣）；「突然變小」看這個音自己的泛音（下面的 muted）
+            quiet = fr.rms < 2 * T.RMS_GATE or db < peak - self.rel["drop"]
             self.quiet = self.quiet + 1 if quiet else 0
-            if self.quiet >= 2:                 # 連續 2 幀很小聲 → 放開了
+            muted = False
+            if self.rel["fast"] is not None and h is not None and len(self.h_hist) >= 2 \
+                    and self.since_new > 3 and self.h_peak is not None:
+                # 約 93 ms 內這個音的泛音掉很多、而且已經比剛撥時小 6 dB 以上 → 用手止音了
+                muted = self.h_hist[-2] - h >= self.rel["fast"] and h < self.h_peak - 6
+            if h is not None:
+                self.h_hist = (self.h_hist + [h])[-3:]
+            if self.quiet >= 2 or muted:        # 放開了
                 fr.released = True
+                fr.release_time = self._refine_release(fr.t)
                 self.sounding = False
         return fr
+
+    def _refine_release(self, t_now: float) -> float:
+        """在最近約 0.3 秒的原始波形裡，找能量下降最多的那一刻（每 256 點約 6 ms 一格）"""
+        B = 256
+        x = self.raw.astype(np.float64)
+        e = 10 * np.log10(np.add.reduceat(x * x, np.arange(0, len(x), B)) + 1e-12)
+        t_blk = t_now - (len(x) - np.arange(0, len(x), B)) / T.SR      # 每格開頭的時間
+        best, t_best = 0.0, None
+        for i in range(3, len(e) - 2):
+            if t_blk[i] < max(self.last_onset + 0.05, t_now - 0.30):  # 不早於這個音撥弦後 50 ms
+                continue
+            drop = np.mean(e[i - 3:i]) - np.mean(e[i:i + 2])            # 前 18 ms 平均 − 後 12 ms 平均
+            if drop > best:
+                best, t_best = drop, t_blk[i]
+        # 掉得夠明顯（6 dB 以上）才用精修的時間；否則用「這一幀最新 46 ms 的開頭」
+        return float(t_best) if (t_best is not None and best >= 6) else t_now - T.HOP / T.SR
 
     def _refine_onset(self, rough: float) -> float:
         """在粗估時間前後，找高頻能量突然暴增的那一刻（每 256 點約 6 ms 一格）"""
@@ -141,6 +202,10 @@ class NoteDetector:
                 self.gate.reject()
                 live, why = False, reason
         new = self.gate.step(mf, live, onset, self._harmonic_rise())
+        if new is not None:
+            # 確認了新音（包含重撥）→ 泛音能量的比較基準從現在重新開始，
+            # 否則撥弦後能量還在往上爬的那幾幀，會被當成又撥了一次
+            self.harm_hist = []
         if live and (new is not None or (m == self.gate.cur and self.gate.since_note <= 2)):
             # 記錄新音剛撥下去那幾幀，它自己的泛音最大有多大聲
             self.note_db = hdb if new is not None or self.note_db is None else max(self.note_db, hdb)
