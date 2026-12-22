@@ -20,3 +20,4 @@ final/board/runner.conf
 unoq_deploy_log.txt
 unoq_venue_log.txt
 mic_choice.json
+final/.cert/

@@ -32,13 +32,15 @@ from calib import LatencyCalibrator
 from recorder import Recorder
 from knockfilter import knock
 from position import HandTracker, candidates
-from micsource import AUTO, MicSource, alsa_auto, alsa_list
+from micsource import AUTO, WEB, MicSource, alsa_auto, alsa_list
 
 # ---------- 共用狀態（聽音執行緒寫入、網頁執行緒讀取） ----------
 LOCK = threading.Lock()
 STATE: dict = {"state": None, "rms": 0.0}
 SEQ = [0]
 MIC: MicSource | None = None   # 網頁上可以換的麥克風（示範／WAV／stdin 模式時是 None）
+HTTPS_PORT: int | None = None  # 有開 https 時的連接埠（瀏覽器要在安全連線下才能用麥克風）
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"   # WebSocket 規格（RFC 6455）固定的字串
 REC = Recorder(os.path.join(os.path.dirname(os.path.abspath(__file__)), "recordings"), T.SR)   # 錄製（聲音＋畫面＋樂譜）
 CMDS: "queue.Queue[dict]" = queue.Queue()   # 網頁送來的滑鼠指令，交給聽音執行緒處理（避免兩個執行緒同時改 tracker）
 
@@ -693,7 +695,7 @@ svg{width:100%;height:auto;display:block}
 #toast{color:var(--ok);font-weight:600;transition:opacity .3s}
 #unlock,.btn{font:inherit;font-size:13px;padding:3px 10px;border-radius:8px;border:1px solid var(--ok);
   background:transparent;color:var(--ok);cursor:pointer}
-.mic select{font:inherit;padding:2px 6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);max-width:340px}
+.mic select{font:inherit;padding:2px 6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);max-width:420px}
 .mic button{font:inherit;padding:1px 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer}
 #micmsg.bad{color:var(--hit)}
 #ign,#knk{transition:color .3s}#ign.flash,#knk.flash{color:var(--hit);font-weight:600}
@@ -1315,32 +1317,114 @@ function update(d,fromReplay){
   $("alt").textContent=others.length?"其他可能："+others.join("、"):"";
   drawTab(d.tab);
 }
-// ---- 麥克風選擇（清單每 4 秒更新一次：插拔 USB 麥克風會自動出現／消失）----
-let micSig="";
+// ---- 麥克風選擇 ----
+// 兩組來源：①程式所在機器（UNO Q）上的錄音裝置 ②打開這個網頁的電腦的麥克風（瀏覽器收音，經 WebSocket 送進去，
+// 像通訊軟體選麥克風一樣；瀏覽器只在 https 或本機網址下才肯用麥克風）
+const LOCALHOST=["localhost","127.0.0.1","::1","[::1]"].includes(location.hostname);
+const CAN_WEB=!LOCALHOST&&window.isSecureContext&&!!(navigator.mediaDevices&&window.AudioWorkletNode);
+const WORKLET=`class Tap extends AudioWorkletProcessor{constructor(){super();this.b=new Int16Array(2048);this.n=0}
+process(inp){const x=inp[0]&&inp[0][0];if(x){for(let i=0;i<x.length;i++){let v=x[i];v=v<-1?-1:(v>1?1:v);this.b[this.n++]=v*32767;
+if(this.n===this.b.length){this.port.postMessage(this.b.buffer,[this.b.buffer]);this.b=new Int16Array(2048);this.n=0}}}return true}}
+registerProcessor("tap",Tap);`;
+let micSig="",micInfo=null,webDevs=[],web=null;
+function micMsg(t,bad){const m=$("micmsg");m.textContent=t||"";m.classList.toggle("bad",!!bad)}
+async function listWebDevs(){
+  if(!CAN_WEB){webDevs=[];return}
+  try{webDevs=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==="audioinput"&&d.deviceId!=="communications")
+        .map(d=>({id:d.deviceId,name:d.label}))}catch(e){webDevs=[]}
+}
+function renderMics(force){
+  const d=micInfo,sel=$("micsel");if(!d)return;
+  const groups=[[d.backend==="alsa"?"UNO Q 上的裝置":"程式所在電腦的裝置",d.opts.filter(o=>o.id!=="web").map(o=>[o.id,o.name])]];
+  if(CAN_WEB){
+    let w=webDevs.filter(x=>x.name).map(x=>["web:"+x.id,"這台電腦："+x.name]);
+    if(!w.length)w=[["web:default","這台電腦的麥克風（第一次會問要不要允許）"]];
+    if(d.want==="web"&&!web)w.push(["web",(d.opts.find(o=>o.id==="web")||{name:"另一個瀏覽器"}).name+"（別的網頁在送）"]);
+    groups.push(["這台電腦（瀏覽器收音，送進"+(d.backend==="alsa"?"板子":"程式")+"）",w]);
+  }else if(!LOCALHOST&&d.https_port){
+    groups.push(["這台電腦",[["gohttps","用這台電腦的麥克風…（會切到 https 網址）"]]]);
+  }
+  const val=web&&d.want==="web"?"web:"+web.id:d.want;
+  const sig=JSON.stringify(groups)+val;
+  if(!force&&(sig===micSig||document.activeElement===sel))return;
+  micSig=sig;sel.innerHTML="";
+  for(const [label,opts] of groups){
+    const g=document.createElement("optgroup");g.label=label;
+    for(const [v,t] of opts){const op=document.createElement("option");op.value=v;op.textContent=t;g.appendChild(op)}
+    sel.appendChild(g);
+  }
+  sel.value=val;if(sel.selectedIndex<0&&web)sel.value="web:default";if(sel.selectedIndex<0)sel.selectedIndex=0;
+}
 async function loadMics(force){
   try{
     const d=await (await fetch("/mics",{cache:"no-store"})).json();
     if(!d.opts||!d.opts.length){$("microw").style.display="none";return}
-    $("microw").style.display="";
-    const sel=$("micsel"),sig=JSON.stringify(d.opts)+d.want;
-    if((force||sig!==micSig)&&document.activeElement!==sel){
-      micSig=sig;sel.innerHTML="";
-      for(const o of d.opts){const op=document.createElement("option");op.value=o.id;op.textContent=o.name;sel.appendChild(op)}
-      sel.value=d.want;
-    }
-    const m=$("micmsg");m.textContent=d.err||"";m.classList.toggle("bad",!!d.err);
+    $("microw").style.display="";micInfo=d;
+    await listWebDevs();renderMics(force);
+    if(web&&d.want==="web"){if(web.ws&&web.ws.readyState===1)micMsg(`● 正在用這台電腦的「${web.name}」收音`)}
+    else if(!web||d.want!=="web")micMsg(d.err,!!d.err);
   }catch(e){}
 }
+function stopWeb(){
+  if(!web)return;const w=web;web=null;w.on=false;
+  try{w.ws&&w.ws.close()}catch(e){}
+  try{w.stream.getTracks().forEach(t=>t.stop())}catch(e){}
+  try{w.ctx.close()}catch(e){}
+}
+function openWs(){
+  if(!web||!web.on)return;
+  const w=web,ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/audio");
+  ws.binaryType="arraybuffer";w.ws=ws;
+  ws.onopen=()=>{ws.send(JSON.stringify({sr:w.ctx.sampleRate,name:w.name}));micMsg(`● 正在用這台電腦的「${w.name}」收音`);setTimeout(()=>loadMics(true),400)};
+  ws.onclose=()=>{if(web===w&&w.on&&w.ws===ws){micMsg("和"+(micInfo&&micInfo.backend==="alsa"?"板子":"程式")+"的連線中斷，重新連線中…",true);setTimeout(openWs,1000)}};
+}
+async function startWeb(id){
+  stopWeb();micMsg("正在開啟這台電腦的麥克風…");
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:{deviceId:id&&id!=="default"?{exact:id}:undefined,
+      echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}});
+    const ctx=new (window.AudioContext||window.webkitAudioContext)();await ctx.resume();
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET],{type:"application/javascript"})));
+    const node=new AudioWorkletNode(ctx,"tap"),mute=ctx.createGain();mute.gain.value=0;   // 接到輸出（音量 0）才會一直處理
+    ctx.createMediaStreamSource(stream).connect(node);node.connect(mute);mute.connect(ctx.destination);
+    const tr=stream.getAudioTracks()[0];
+    const w={id:(tr.getSettings&&tr.getSettings().deviceId)||id||"default",name:tr.label||"麥克風",stream,ctx,ws:null,on:true};
+    web=w;
+    node.port.onmessage=e=>{const ws=w.ws;if(ws&&ws.readyState===1&&ws.bufferedAmount<262144)ws.send(e.data)};
+    tr.onended=()=>{if(web===w){stopWeb();micMsg("這台電腦的麥克風被拔掉或停用了",true);loadMics(true)}};
+    try{localStorage.setItem("webMic",w.id)}catch(e){}
+    openWs();
+  }catch(e){
+    stopWeb();
+    micMsg(e&&e.name==="NotAllowedError"?"瀏覽器不允許用麥克風：點網址列左邊的圖示，把「麥克風」改成允許":
+           "打不開這台電腦的麥克風："+(e&&e.message||e),true);
+    loadMics(true);
+  }
+}
 $("micsel").onchange=async()=>{
-  const m=$("micmsg");m.classList.remove("bad");m.textContent="切換中…";
+  const sel=$("micsel"),v=sel.value;sel.blur();
+  if(v==="gohttps"){location.href=`https://${location.hostname}:${micInfo.https_port}/`;return}
+  if(v==="web")return;
+  if(v.startsWith("web:")){await startWeb(v.slice(4));return}
+  stopWeb();try{localStorage.removeItem("webMic")}catch(e){}
+  micMsg("切換中…");
   try{
     const r=await (await fetch("/pin",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({mic:$("micsel").value})})).json();
-    m.textContent=r.msg;m.classList.toggle("bad",!r.ok);
-  }catch(e){m.textContent="切換失敗，請再試一次";m.classList.add("bad")}
-  $("micsel").blur();setTimeout(()=>loadMics(true),1500);
+      body:JSON.stringify({mic:v})})).json();
+    micMsg(r.msg,!r.ok);
+  }catch(e){micMsg("切換失敗，請再試一次",true)}
+  setTimeout(()=>loadMics(true),1500);
 };
 $("micref").onclick=()=>loadMics(true);
+if(CAN_WEB){
+  navigator.mediaDevices.addEventListener("devicechange",()=>loadMics(true));
+  let saved=null;try{saved=localStorage.getItem("webMic")}catch(e){}
+  if(saved){   // 上次用這台電腦的麥克風：瀏覽器規定要點一下頁面才能開始收音
+    setTimeout(()=>{if(!web)micMsg("點一下頁面任何地方，就會接回這台電腦的麥克風")},800);
+    const go=()=>{document.removeEventListener("pointerdown",go,true);if(!web)startWeb(saved)};
+    document.addEventListener("pointerdown",go,true);
+  }
+}
 loadMics(true);setInterval(()=>loadMics(false),4000);
 function connect(){
   const es=new EventSource("/events");
@@ -1403,6 +1487,68 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def ws_audio(self):
+        """最小的 WebSocket 伺服器（只收不送）：第一則文字訊息是 {"sr": 取樣率, "name": 裝置名稱}，
+        之後每則二進位訊息是 16-bit 單聲道 PCM"""
+        import base64
+        import hashlib
+        import struct
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key or self.headers.get("Upgrade", "").lower() != "websocket" or MIC is None:
+            self.send_error(400)
+            return
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+        rf, token = self.rfile, None
+
+        def read(n):
+            b = rf.read(n)
+            if len(b) < n:
+                raise EOFError
+            return b
+        try:
+            while True:
+                h = read(2)
+                op, masked, ln = h[0] & 0x0F, h[1] & 0x80, h[1] & 0x7F
+                if ln == 126:
+                    ln = struct.unpack(">H", read(2))[0]
+                elif ln == 127:
+                    ln = struct.unpack(">Q", read(8))[0]
+                if ln > 1 << 20:                        # 一則訊息不會超過 1 MB
+                    break
+                mask = read(4) if masked else None
+                data = read(ln) if ln else b""
+                if mask:
+                    a = np.frombuffer(data, np.uint8)
+                    data = (a ^ np.resize(np.frombuffer(mask, np.uint8), len(a))).tobytes()
+                if op == 8:                             # 關閉
+                    break
+                if op == 9:                             # ping → pong
+                    self.wfile.write(bytes([0x8A, len(data)]) + data[:125])
+                    self.wfile.flush()
+                elif op == 1:
+                    msg = json.loads(data.decode("utf-8") or "{}")
+                    if token is None:
+                        token = MIC.web_open(int(msg.get("sr", T.SR)), str(msg.get("name", "")))
+                elif op in (0, 2) and token is not None:
+                    MIC.web_push(token, data[: len(data) // 2 * 2])
+        except (EOFError, OSError, ValueError):
+            pass
+        finally:
+            if token is not None:
+                MIC.web_close(token)
+            try:
+                self.wfile.write(b"\x88\x00")
+                self.wfile.flush()
+            except OSError:
+                pass
+
     def do_GET(self):
         if self.path == "/":
             body = PAGE.encode("utf-8")
@@ -1411,8 +1557,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == "/audio":                      # 瀏覽器用 WebSocket 送麥克風的聲音進來
+            self.ws_audio()
         elif self.path == "/mics":                       # 麥克風清單（網頁的下拉選單）
-            body = json.dumps(MIC.info() if MIC else {"opts": []}, ensure_ascii=False).encode("utf-8")
+            info = MIC.info() if MIC else {"opts": []}
+            info["https_port"] = HTTPS_PORT
+            body = json.dumps(info, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -1481,6 +1631,75 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
 
+def ensure_cert(folder: str):
+    """https 用的自簽憑證（第一次啟動時產生，存在 .cert/；瀏覽器會警告「不是私人連線」，按「繼續前往」即可）"""
+    import shutil
+    import subprocess
+    cert, key = os.path.join(folder, "cert.pem"), os.path.join(folder, "key.pem")
+    if os.path.exists(cert) and os.path.exists(key):
+        return cert, key
+    os.makedirs(folder, exist_ok=True)
+    if shutil.which("openssl"):
+        r = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+                            "-days", "3650", "-subj", "/CN=guitar-fretboard", "-keyout", key, "-out", cert],
+                           capture_output=True)
+        if r.returncode == 0:
+            return cert, key
+    try:                                                    # 沒有 openssl 指令：試 cryptography 套件
+        import datetime
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, "guitar-fretboard")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        c = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(k.public_key())
+             .serial_number(x509.random_serial_number()).not_valid_before(now)
+             .not_valid_after(now + datetime.timedelta(days=3650)).sign(k, hashes.SHA256()))
+        with open(key, "wb") as f:
+            f.write(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                    serialization.NoEncryption()))
+        with open(cert, "wb") as f:
+            f.write(c.public_bytes(serialization.Encoding.PEM))
+        return cert, key
+    except Exception:
+        return None
+
+
+class QuietServer(ThreadingHTTPServer):
+    """https 連線在握手時被瀏覽器拒絕（還沒按「繼續前往」）是正常的，不要印一大串錯誤"""
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        import ssl
+        import sys
+        if isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def start_https(host: str, port: int):
+    """另外開一個 https 伺服器（同一套網頁）：瀏覽器只在 https 下才肯用麥克風"""
+    import ssl
+    global HTTPS_PORT
+    pair = ensure_cert(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cert"))
+    if not pair:
+        print("[沒有 openssl，無法開 https：網頁上不能用這台電腦的麥克風]", flush=True)
+        return
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(*pair)
+        srv = QuietServer((host, port), Handler)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+    except (OSError, ssl.SSLError) as e:
+        print(f"[https 啟動失敗：{e}]", flush=True)
+        return
+    HTTPS_PORT = port
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print(f"https：https://<這台機器的 IP>:{port}/（要用這台電腦的麥克風時開這個；第一次會警告憑證，按「繼續前往」）",
+          flush=True)
+
+
 def main():
     global OUTLIER_SEMITONES, OUTLIER_SEC, KNOCK_FILTER, DEBUG, ANCHOR_SEC, LEVEL_DROP_DB, RELEASE_MODE
     ap = argparse.ArgumentParser(description="吉他指板即時顯示")
@@ -1494,6 +1713,9 @@ def main():
                     help=f"從標準輸入讀 16-bit 單聲道 {T.SR} Hz 的聲音（例：arecord … | python3 fretboard.py --stdin）")
     ap.add_argument("--host", default="127.0.0.1", help="UNO Q 上用 0.0.0.0 讓手機連線")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--https-port", type=int, default=None,
+                    help="另外開 https（讓別台電腦的瀏覽器能把麥克風的聲音送進來）；"
+                         "--host 不是本機時預設 8443，0 = 不開")
     ap.add_argument("--gate", type=float, default=T.RMS_GATE, help="音量門檻")
     ap.add_argument("--outlier", type=int, default=OUTLIER_SEMITONES,
                     help=f"抗干擾：高出幾個半音算離群，0 = 關閉（預設 {OUTLIER_SEMITONES}）")
@@ -1539,11 +1761,12 @@ def main():
                 backend = "alsa"
         if backend == "alsa":
             initial = None if a.alsa in (None, "auto") else a.alsa       # 指令列指定的優先；沒指定就用上次網頁選的
-            MIC = MicSource("alsa", lambda d, stop, status: alsa_blocks(d, stop, status), state, initial)
+            MIC = MicSource("alsa", lambda d, stop, status: alsa_blocks(d, stop, status), state, initial,
+                            sr=T.SR, hop=T.HOP)
         else:
             initial = None if a.device is None else str(a.device)
             MIC = MicSource("sd", lambda d, stop, status: mic_blocks(None if d is None else int(d), stop),
-                            state, initial)
+                            state, initial, sr=T.SR, hop=T.HOP)
         source = MIC.blocks()
     if a.record:
         source = recording(source, a.record)
@@ -1551,6 +1774,9 @@ def main():
 
     server = ThreadingHTTPServer((a.host, a.port), Handler)
     server.daemon_threads = True
+    https_port = a.https_port if a.https_port is not None else (0 if a.host in ("127.0.0.1", "localhost") else 8443)
+    if https_port and MIC is not None:
+        start_https(a.host, https_port)
     url = f"http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port}/"
     print(f"指板顯示已啟動：{url}")
     if a.host == "0.0.0.0":

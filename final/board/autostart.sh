@@ -12,6 +12,7 @@ NAME=guitar-fretboard
 PORT="${PORT:-8000}"
 case "${1:-status}" in
   on)
+    make_cert
     docker rm -f "$NAME" >/dev/null 2>&1
     pkill -f "fretboard.py" 2>/dev/null
     # 音效裝置用掛載＋cgroup 規則（不是 --device）：開機後才插上的 USB 麥克風也看得到，網頁上可以直接換
@@ -20,7 +21,8 @@ case "${1:-status}" in
       -u "$(id -u):$(id -g)" -e HOME=/tmp \
       -v "$PWD":/app -w /app --entrypoint python3 "$IMAGE" \
       -u fretboard.py --alsa "${MIC:-auto}" --host 0.0.0.0 --port "$PORT" --no-browser ${ARGS:-} >/dev/null \
-      && echo "已開啟自動啟動：開機後約 30 秒就能打開 http://192.168.7.2:$PORT/（USB 線）或 http://$(board_ip):$PORT/（Wi-Fi）"
+      && echo "已開啟自動啟動：開機後約 30 秒就能打開 http://192.168.7.2:$PORT/（USB 線）或 http://$(board_ip):$PORT/（Wi-Fi）" \
+      && echo "要用電腦的麥克風：打開 https://192.168.7.2:8443/（第一次會警告憑證，按「進階 → 繼續前往」），在「麥克風」選單選「這台電腦：…」"
     ;;
   off)
     docker rm -f "$NAME" >/dev/null 2>&1; echo "已關閉自動啟動"

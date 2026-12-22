@@ -19,7 +19,9 @@ if [ "${1:-}" = stop ]; then stop_all; echo "已停止"; exit 0; fi
 stop_all                                   # 先停掉上一次的（避免連接埠被占用）
 RUNNER=host; [ -f board/runner.conf ] && . board/runner.conf
 PORT="${PORT:-8000}"
+make_cert
 echo "指板顯示：在同一個 Wi-Fi 的電腦或手機打開 http://$(board_ip):$PORT/   （Ctrl+C 結束）"
+echo "要用打開網頁那台電腦的麥克風：改開 https://$(board_ip):8443/，在「麥克風」選單選「這台電腦：…」"
 
 case "${1:-}" in
   --demo|--demo-rhythm|--wav) exec_src="";;

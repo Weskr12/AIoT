@@ -24,6 +24,13 @@ mic_device() {   # 找錄音裝置 → plughw:卡,裝置（plughw 自動轉取�
   echo "$line" | sed -n 's/^card \([0-9]*\):.*device \([0-9]*\):.*/plughw:\1,\2/p'
 }
 
+make_cert() {   # https 用的自簽憑證（瀏覽器只在 https 下才肯用麥克風）；容器裡不一定有 openssl，先在板子上做好
+  [ -f .cert/cert.pem ] && [ -f .cert/key.pem ] && return 0
+  command -v openssl >/dev/null 2>&1 || return 0
+  mkdir -p .cert && openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 -subj /CN=guitar-fretboard \
+    -keyout .cert/key.pem -out .cert/cert.pem >/dev/null 2>&1
+}
+
 board_ip() {   # Wi-Fi 的 IP；沒有 wlan0 就用第一個非 Docker 的 IP
   ip=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
   [ -z "$ip" ] && ip=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -v '^172\.17\.' | grep '\.' | head -1)
