@@ -11,7 +11,7 @@ where tar >nul 2>nul || (echo tar not found ^(needs Windows 10 1803 or later^). 
 
 echo.
 echo [1/2] Upload to %BOARD%:~/guitar and run tests (enter the board password once)
-tar -cf - tuner.py position.py notegate.py knockfilter.py detector.py rhythm.py calib.py recorder.py fretboard.py unoq_test.py static board | ssh %BOARD% "mkdir -p ~/guitar && tar -xf - -C ~/guitar && cd ~/guitar && sh board/setup.sh"
+tar -cf - tuner.py position.py notegate.py knockfilter.py detector.py rhythm.py calib.py recorder.py fretboard.py micsource.py unoq_test.py static board | ssh %BOARD% "mkdir -p ~/guitar && tar -xf - -C ~/guitar && cd ~/guitar && sh board/setup.sh"
 echo.
 set "GO="
 set /p "GO=[2/2] Start it on the board now? (Y = microphone / D = demo melody / N = no): "

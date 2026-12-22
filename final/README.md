@@ -334,6 +334,19 @@ python3 fretboard.py --host 0.0.0.0   # UNO Q 上用：同一個 Wi-Fi 的手機
 
 Windows 可以直接雙擊 `run_fretboard.bat`。
 
+### 選麥克風
+
+網頁上方音量條下面有「麥克風」下拉選單，選了就立刻切換，不用重開程式；選擇會記在 `mic_choice.json`（用裝置名稱記，重開機或編號變了也找得到；記住的那支沒接時自動選）。
+
+| 在哪裡跑 | 清單內容 |
+|---|---|
+| 電腦（sounddevice） | 系統預設，加上系統裡所有錄音裝置（Windows 只列同一組驅動，同一支麥克風不會重複出現） |
+| UNO Q（arecord） | 自動（優先 USB 麥克風，其次 UNO Q Audio），加上 USB 麥克風和 UNO Q Audio；板載 Imola 沒有麥克風，不列 |
+
+- 插拔 USB 麥克風後清單每 4 秒自動更新（也可以按 ↻）；選「自動」時插上 USB 麥克風會自動換過去
+- 選的那支打不開（被占用、拔掉）時，會換回原本那支並用紅字顯示原因
+- 指令列指定的 `--device`／`--alsa 裝置` 優先於記住的選擇
+
 架構上，Python 負責聽音（沿用 `tuner.py` 的偵測核心），內建一個只用標準函式庫的小型網頁伺服器，透過 Server-Sent Events 每秒推送約 20 次結果，瀏覽器用 SVG 畫指板（琴格照真實比例越往高把位越窄）。之後搬到 UNO Q 上不用接螢幕，用手機瀏覽器就能看。
 
 ## 使用方式
@@ -375,8 +388,8 @@ flowchart LR
 不需要 sudo、不需要裝套件：
 - **Python**：板子本身的 python3 有 numpy 就直接用；沒有的話改用 App Lab 內建的 Docker 映像檔
   `python-apps-base`（裡面已有 numpy，期中專題的辨識也是用它）；都不行才試 `pip install --user numpy`
-- **麥克風**：用 ALSA 的 `arecord` 收音（`--alsa`，自動找第一個 USB 錄音裝置、用 `plughw` 自動轉成 44.1 kHz 單聲道），
-  不需要 PortAudio／sounddevice；用 Docker 時板子上的 `arecord` 經過管線把聲音送進容器（`--stdin`）
+- **麥克風**：用 ALSA 的 `arecord` 收音（`--alsa`，自動優先 USB 麥克風、其次 UNO Q Audio，用 `plughw` 自動轉成 44.1 kHz 單聲道），
+  不需要 PortAudio／sounddevice；用 Docker 時容器直接讀板子的音效裝置（掛載 `/dev/snd` 加 cgroup 規則，之後才插上的 USB 麥克風也看得到），網頁上可以換麥克風
 - 電腦上沒裝 sounddevice 時，`fretboard.py` 也會自動改用 `arecord`
 
 在板子上手動操作：
@@ -384,7 +397,7 @@ flowchart LR
 ```bash
 cd ~/guitar
 sh board/setup.sh                     # 檢查環境＋完整測試（報告存在 unoq_test_report.txt）
-sh board/run.sh                       # 用 USB 麥克風啟動
+sh board/run.sh                       # 用麥克風啟動（網頁上可以換）
 sh board/run.sh --demo                # 沒有麥克風：播放示範旋律
 MIC=plughw:1,0 PORT=8080 sh board/run.sh --release normal   # 指定麥克風、連接埠、其他參數
 ```

@@ -32,11 +32,13 @@ from calib import LatencyCalibrator
 from recorder import Recorder
 from knockfilter import knock
 from position import HandTracker, candidates
+from micsource import AUTO, MicSource, alsa_auto, alsa_list
 
 # ---------- 共用狀態（聽音執行緒寫入、網頁執行緒讀取） ----------
 LOCK = threading.Lock()
 STATE: dict = {"state": None, "rms": 0.0}
 SEQ = [0]
+MIC: MicSource | None = None   # 網頁上可以換的麥克風（示範／WAV／stdin 模式時是 None）
 REC = Recorder(os.path.join(os.path.dirname(os.path.abspath(__file__)), "recordings"), T.SR)   # 錄製（聲音＋畫面＋樂譜）
 CMDS: "queue.Queue[dict]" = queue.Queue()   # 網頁送來的滑鼠指令，交給聽音執行緒處理（避免兩個執行緒同時改 tracker）
 
@@ -420,29 +422,20 @@ def _feed(blocks):
                 anchor=anchor_info(), score=score_info(), diag=diag, calib=calib_info(), rec=rec_info())
 
 
-def mic_blocks(device):
+def mic_blocks(device, stop=None):
     import sounddevice as sd
     with sd.InputStream(samplerate=T.SR, channels=1, blocksize=T.HOP,
                         device=device, dtype="float32") as stream:
-        while True:
+        while not (stop and stop()):
             block, _ = stream.read(T.HOP)
             yield block[:, 0]
 
 
-def alsa_device() -> str:
-    """找錄音裝置，回傳 plughw:卡,裝置（plughw 會自動轉取樣率和聲道數）
+def alsa_device() -> str | None:
+    """找錄音裝置，回傳 plughw:卡,裝置（plughw 會自動轉取樣率和聲道數）；找不到回傳 None
     優先 USB 麥克風；其次 UAC2 Gadget（UNO Q 當電腦的 USB 音效卡：電腦播給「UNO Q Audio」的聲音）；
     UNO Q 內建的 Imola 音效晶片沒有麥克風，不用"""
-    import re
-    import subprocess
-    out = subprocess.run(["arecord", "-l"], capture_output=True, text=True).stdout
-    cards = [(m.group(1), m.group(2), m.group(0)) for m in re.finditer(r"^card (\d+):.*?device (\d+):.*$", out, re.M)]
-    cards = [c for c in cards if "imola" not in c[2].lower()]
-    usb = [c for c in cards if "gadget" not in c[2].lower()]
-    pick = (usb or cards or [None])[0]
-    if pick is None:
-        raise SystemExit("找不到錄音裝置：請插上 USB 麥克風，或把 UNO Q 用 USB 接電腦（UNO Q Audio）")
-    return f"plughw:{pick[0]},{pick[1]}"
+    return alsa_auto(alsa_list())
 
 
 def raw_blocks(f):
@@ -459,33 +452,80 @@ def raw_blocks(f):
             buf = b""
 
 
-def alsa_blocks(device):
+def alsa_blocks(device, stop=None, status=None):
     """用 arecord 收音（UNO Q 等 Linux 板子：不用裝 PortAudio／sounddevice）。
-    arecord 結束時（例如電腦還沒開始送聲音給 UNO Q Audio）自動重開，不會讓聽音停掉"""
+    arecord 結束時（例如電腦還沒開始送聲音給 UNO Q Audio）自動重開，不會讓聽音停掉。
+    device 是 None／"auto" 時每次重開都重新找（中途插上 USB 麥克風也會用到）；
+    stop() 變成 True 就結束（網頁上換麥克風）；status(msg) 回報收不到聲音"""
     import subprocess
-    dev = alsa_device() if device in (None, "auto") else device
-    print(f"麥克風（ALSA）：{dev}", flush=True)
-    cmd = ["arecord", "-q", "-D", dev, "-f", "S16_LE", "-r", str(T.SR), "-c", "1", "-t", "raw",
-           "--buffer-time=200000"]
-    fails = 0
-    while True:
+    stop = stop or (lambda: False)
+    status = status or (lambda msg: None)
+    auto = device in (None, "auto")
+    fails, last = 0, None
+    while not stop():
+        dev = alsa_device() if auto else device
+        if dev is None:
+            fails += 1
+            status("找不到錄音裝置：請插上 USB 麥克風，或把 UNO Q 用 USB 接電腦（UNO Q Audio）")
+            if fails in (1, 10) or fails % 60 == 0:
+                print("[找不到錄音裝置：請插上 USB 麥克風，或把 UNO Q 用 USB 接電腦]", flush=True)
+            time.sleep(1.0)
+            continue
+        if dev != last:
+            print(f"麥克風（ALSA）：{dev}", flush=True)
+            last = dev
+        cmd = ["arecord", "-q", "-D", dev, "-f", "S16_LE", "-r", str(T.SR), "-c", "1", "-t", "raw",
+               "--buffer-time=200000"]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        switched = []
+
+        def watch(p=p, dev=dev):                # 換麥克風時 arecord 可能正卡在等聲音：直接結束它
+            k = 0
+            while p.poll() is None:
+                if stop():
+                    p.kill()
+                    return
+                k += 1
+                if auto and k % 30 == 0 and alsa_device() not in (None, dev):   # 自動模式：插上 USB 麥克風就換過去
+                    switched.append(1)
+                    p.kill()
+                    return
+                time.sleep(0.1)
+        threading.Thread(target=watch, daemon=True).start()
         got = 0
         try:
             for block in raw_blocks(p.stdout):
+                if got == 0:
+                    status("")
                 got += 1
                 yield block
+                if stop():
+                    return
         finally:
             p.kill()
             p.wait()
+        if stop():
+            return
+        if switched:
+            continue
         if got > 20:
             fails = 0
             print("[收音中斷，自動重開 arecord]", flush=True)
         else:
             fails += 1
+            status("還收不到聲音" + ("：電腦有在播給「UNO Q Audio」嗎？" if "gadget" in alsa_card_name(dev) else ""))
             if fails in (1, 10) or fails % 60 == 0:
                 print(f"[還收不到聲音（第 {fails} 次重試）：電腦有在播給「UNO Q Audio」嗎？]", flush=True)
         time.sleep(1.0)
+
+
+def alsa_card_name(dev: str) -> str:
+    """plughw:1,0 → 那張卡在 arecord -l 裡的名稱（小寫），找不到回傳空字串"""
+    for o in alsa_list():
+        if o["id"] == dev:
+            return "gadget" if o["gadget"] else o["name"].lower()
+    return ""
 
 
 def stdin_blocks():
@@ -653,6 +693,9 @@ svg{width:100%;height:auto;display:block}
 #toast{color:var(--ok);font-weight:600;transition:opacity .3s}
 #unlock,.btn{font:inherit;font-size:13px;padding:3px 10px;border-radius:8px;border:1px solid var(--ok);
   background:transparent;color:var(--ok);cursor:pointer}
+.mic select{font:inherit;padding:2px 6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);max-width:340px}
+.mic button{font:inherit;padding:1px 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer}
+#micmsg.bad{color:var(--hit)}
 #ign,#knk{transition:color .3s}#ign.flash,#knk.flash{color:var(--hit);font-weight:600}
 </style></head>
 <body><main id="app" class="idle">
@@ -665,6 +708,8 @@ svg{width:100%;height:auto;display:block}
     <div class="row status"><span id="hz">— Hz</span><span id="cents"></span>
       <span>音量 <span class="vol"><div id="vol"></div></span></span><span id="conn">連線中…</span>
       <span id="ign"></span><span id="knk"></span></div>
+    <div class="row status mic" id="microw" style="display:none"><label>麥克風 <select id="micsel"></select></label>
+      <button id="micref" title="重新整理麥克風清單（插拔麥克風後按）">↻</button><span id="micmsg"></span></div>
     <div class="row status" id="diag" style="font-size:13px"></div>
   </div>
 </section>
@@ -1270,6 +1315,33 @@ function update(d,fromReplay){
   $("alt").textContent=others.length?"其他可能："+others.join("、"):"";
   drawTab(d.tab);
 }
+// ---- 麥克風選擇（清單每 4 秒更新一次：插拔 USB 麥克風會自動出現／消失）----
+let micSig="";
+async function loadMics(force){
+  try{
+    const d=await (await fetch("/mics",{cache:"no-store"})).json();
+    if(!d.opts||!d.opts.length){$("microw").style.display="none";return}
+    $("microw").style.display="";
+    const sel=$("micsel"),sig=JSON.stringify(d.opts)+d.want;
+    if((force||sig!==micSig)&&document.activeElement!==sel){
+      micSig=sig;sel.innerHTML="";
+      for(const o of d.opts){const op=document.createElement("option");op.value=o.id;op.textContent=o.name;sel.appendChild(op)}
+      sel.value=d.want;
+    }
+    const m=$("micmsg");m.textContent=d.err||"";m.classList.toggle("bad",!!d.err);
+  }catch(e){}
+}
+$("micsel").onchange=async()=>{
+  const m=$("micmsg");m.classList.remove("bad");m.textContent="切換中…";
+  try{
+    const r=await (await fetch("/pin",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({mic:$("micsel").value})})).json();
+    m.textContent=r.msg;m.classList.toggle("bad",!r.ok);
+  }catch(e){m.textContent="切換失敗，請再試一次";m.classList.add("bad")}
+  $("micsel").blur();setTimeout(()=>loadMics(true),1500);
+};
+$("micref").onclick=()=>loadMics(true);
+loadMics(true);setInterval(()=>loadMics(false),4000);
 function connect(){
   const es=new EventSource("/events");
   es.onopen=()=>$("conn").textContent="● 已連線";
@@ -1302,6 +1374,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if "mic" in data:                            # 網頁上換麥克風（直接切換，不經過聽音執行緒）
+                ok, msg = MIC.select(str(data["mic"])) if MIC else (False, "現在不是用麥克風收音（示範／WAV 模式）")
+                body = json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if data.get("metro") or data.get("rec"):
                 cmd = dict(data, event=threading.Event(), reply=None, recv=recv)
             elif data.get("clear"):
@@ -1327,6 +1408,14 @@ class Handler(BaseHTTPRequestHandler):
             body = PAGE.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/mics":                       # 麥克風清單（網頁的下拉選單）
+            body = json.dumps(MIC.info() if MIC else {"opts": []}, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1436,17 +1525,26 @@ def main():
         source = realtime(T.read_wav(a.wav), loop=True)
     elif a.stdin:
         source = stdin_blocks()
-    elif a.alsa:
-        source = alsa_blocks(a.alsa)
     else:
-        try:
-            import sounddevice  # noqa: F401
-            source = mic_blocks(a.device)
-        except (ImportError, OSError):          # 沒裝 sounddevice／PortAudio（例如 UNO Q）→ 改用 arecord
-            import shutil
-            if not shutil.which("arecord"):
-                raise SystemExit("沒有 sounddevice 也沒有 arecord：請 pip install sounddevice，或在 Linux 上裝 alsa-utils")
-            source = alsa_blocks("auto")
+        global MIC
+        state = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mic_choice.json")
+        backend = "alsa" if a.alsa else "sd"
+        if backend == "sd":
+            try:
+                import sounddevice  # noqa: F401
+            except (ImportError, OSError):      # 沒裝 sounddevice／PortAudio（例如 UNO Q）→ 改用 arecord
+                import shutil
+                if not shutil.which("arecord"):
+                    raise SystemExit("沒有 sounddevice 也沒有 arecord：請 pip install sounddevice，或在 Linux 上裝 alsa-utils")
+                backend = "alsa"
+        if backend == "alsa":
+            initial = None if a.alsa in (None, "auto") else a.alsa       # 指令列指定的優先；沒指定就用上次網頁選的
+            MIC = MicSource("alsa", lambda d, stop, status: alsa_blocks(d, stop, status), state, initial)
+        else:
+            initial = None if a.device is None else str(a.device)
+            MIC = MicSource("sd", lambda d, stop, status: mic_blocks(None if d is None else int(d), stop),
+                            state, initial)
+        source = MIC.blocks()
     if a.record:
         source = recording(source, a.record)
     threading.Thread(target=feed, args=(source,), daemon=True).start()

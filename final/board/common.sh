@@ -3,11 +3,17 @@ IMAGE="${IMAGE:-ghcr.io/arduino/app-bricks/python-apps-base:0.13.2}"   # App Lab
 
 py() {   # 用選好的 Python 執行（板子本身的 python3，或 App Lab 的 Docker 映像檔）
   if [ "${RUNNER:-host}" = docker ]; then
+    # 音效裝置用「掛載 /dev/snd ＋ cgroup 規則」而不是 --device：之後才插上的 USB 麥克風，容器裡也看得到
     docker run --rm -i --init --network host ${DOCKER_NAME:+--name $DOCKER_NAME} -u "$(id -u):$(id -g)" -e HOME=/tmp \
+      -v /dev/snd:/dev/snd --device-cgroup-rule='c 116:* rmw' --group-add "$(audio_gid)" \
       -v "$PWD":/app -w /app --entrypoint python3 "$IMAGE" -u "$@"
   else
     python3 -u "$@"
   fi
+}
+
+audio_gid() {   # audio 群組的編號（容器裡要有這個群組才能開音效裝置）
+  g=$(getent group audio | cut -d: -f3); echo "${g:-29}"
 }
 
 mic_device() {   # 找錄音裝置 → plughw:卡,裝置（plughw 自動轉取樣率／聲道）
